@@ -1,15 +1,15 @@
 //! # Module: `trainer`
-//! Mirror-Cycle Language & Code Acquisition Pipeline (`Read <-> Write`), Vital Dynamics Engine
-//! ($\mathcal{L}_{\text{fric}}, R_{\text{cur}}, R_{\text{sync}}$), streaming curriculum over the
-//! datasets in `datasets.json`, held-out evaluation, and open-ended byte-by-byte generation.
+//! Training loop of the tables-only model (read a byte, predict it with the mixed context
+//! tables, learn the mixer and the exact counts), streaming curriculum over the datasets in
+//! `datasets.json`, held-out evaluation, and open-ended byte-by-byte generation.
 //!
-//! Every output is produced byte by byte from the learned tables and HDC projections; there are
-//! no canned answers, templates, or intent classifiers anywhere in this module.
+//! Every output is produced byte by byte from the learned tables; there are no canned
+//! answers, templates, or intent classifiers anywhere in this module.
 
-use crate::chaos_engine::{ChaosEngine, NUM_CHAINS};
 use crate::context_tables::{ContextTables, TableLog};
 use crate::datasets::{SampleSource, is_holdout};
-use crate::hdc_memory::{BYTE_VOCAB, END_OF_SAMPLE, HDC_DIM, HISTORY_LEN, HdcMemory, NUM_CONCEPTS};
+use crate::cortex::{Cortex, CortexState};
+use crate::memory::{BYTE_VOCAB, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -80,37 +80,39 @@ pub struct WeightedSource {
     pub weight: usize,
 }
 
-/// Accumulated wall time of each part of the mirror cycle (`logos medir`).
+/// Accumulated wall time of each part of a training step (`logos medir`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepTiming {
     pub steps: u64,
-    pub swarm: f64,
-    pub reread: f64,
+    pub scores: f64,
+    pub mix: f64,
     pub read: f64,
     pub plasticity: f64,
     pub total: f64,
 }
 
-/// The Project-Logos Mirror-Cycle Trainer.
+/// The Logos-Cortex trainer (tables-only baseline).
 pub struct LogosTrainer {
     pub config: TrainerConfig,
-    pub memory: HdcMemory,
-    pub chaos: ChaosEngine,
-    /// Exponential moving averages of the three Vital Forces.
-    pub ema_entropy: f32,
-    pub ema_curiosity: f32,
-    pub ema_friction: f32,
-    pub ema_sync: f32,
+    pub memory: Memory,
+    /// Exponential moving averages of the argmax accuracy and of the bits per byte.
     pub ema_accuracy: f32,
-    /// When `Some`, `step_mirror_cycle` accumulates per-phase timings.
+    pub ema_bits: f32,
+    /// When `Some`, `step` accumulates per-phase timings.
     pub timing: Option<StepTiming>,
     /// Generation temperature over the potentials: 0 = greedy (always the strongest byte).
     pub sample_temperature: f32,
+    /// Seed of the deterministic sampler used when `sample_temperature` > 0.
+    pub seed: u64,
+    /// The Latent Cortex, if this brain has one (trained with `entrenar --cortex`).
+    pub cortex: Option<crate::cortex::Cortex>,
+    /// Recurrent state of the cortex during chat and generation.
+    pub cortex_state: Option<CortexState>,
 }
 
-/// Small piece of `HdcMemory` state that generation temporarily modifies.
+/// Small piece of `Memory` state that generation temporarily modifies.
 struct GenerationSnapshot {
-    conv_history: [u8; crate::hdc_memory::CONV_HISTORY_LEN],
+    conv_history: [u8; crate::memory::CONV_HISTORY_LEN],
     brace_depth: i32,
     paren_depth: i32,
     bracket_depth: i32,
@@ -128,18 +130,17 @@ pub enum StopReason {
 }
 
 impl LogosTrainer {
-    pub fn new(config: TrainerConfig, memory: HdcMemory, chaos: ChaosEngine) -> Self {
+    pub fn new(config: TrainerConfig, memory: Memory) -> Self {
         Self {
             config,
             memory,
-            chaos,
-            ema_entropy: 1.85,
-            ema_curiosity: 0.25,
-            ema_friction: 0.65,
-            ema_sync: 0.20,
             ema_accuracy: 0.10,
+            ema_bits: 8.0,
             timing: None,
             sample_temperature: 0.0,
+            seed: 1,
+            cortex: None,
+            cortex_state: None,
         }
     }
 
@@ -148,12 +149,16 @@ impl LogosTrainer {
         if !self.config.checkpoint_path.exists() {
             return Ok(false);
         }
-        self.memory.load_checkpoint(&self.config.checkpoint_path)?;
+        let mut rest = self.memory.load_checkpoint(&self.config.checkpoint_path)?;
+        self.cortex = crate::cortex::Cortex::read_from(&mut rest)?;
         Ok(true)
     }
 
     pub fn save_checkpoint(&self) -> Result<()> {
-        self.memory.save_checkpoint(&self.config.checkpoint_path)
+        match &self.cortex {
+            Some(c) => self.memory.save_checkpoint(&self.config.checkpoint_path, Some(&|w: &mut dyn Write| c.write_to(w))),
+            None => self.memory.save_checkpoint(&self.config.checkpoint_path, None),
+        }
     }
 
     /// Reads `progreso.json` (samples consumed per dataset name).
@@ -184,105 +189,37 @@ impl LogosTrainer {
         Ok(())
     }
 
-    /// Executes a single **Mirror Cycle (`Read <-> Write`)** step on incoming byte `target_byte`.
-    pub fn step_mirror_cycle(&mut self, target_byte: u8) -> (u8, [u8; NUM_CHAINS]) {
+    /// One training step on the incoming byte `target_byte`: predict it from the tables
+    /// (mixed potentials), let the mixer learn from the true byte, read it, and add it to the
+    /// counts of every table. Returns the predicted (argmax) byte.
+    pub fn step(&mut self, target_byte: u8) -> u8 {
         let t_start = Instant::now();
         let pre_history = self.memory.history;
-        let prev1 = self.memory.prev_byte;
-        let pre_read_state = self.memory.active_context.clone();
-
-        // 1. SWARM COLLAPSE (WRITE / BABBLE): 10 Chaotic Chains interfere to emit a byte
-        let scores = self.memory.component_scores(
-            &self.memory.active_context,
-            &self.memory.global_inertial_field,
-            &self.memory.history,
-        );
-        let potentials = HdcMemory::mix_components(&scores, &self.memory.active_mix(&scores));
-        let collapse = self
-            .chaos
-            .collapse_from_potentials(prev1, potentials, &mut self.memory);
-        let emitted_byte = collapse.emitted_byte;
-        let t_swarm = Instant::now();
-
-        // 2. MIRROR RE-READ CHECK: What internal state would our emitted byte produce?
-        let hypothetical_state = self.memory.probe_hypothetical_read(prev1, emitted_byte);
-        let syntax_penalty = self.memory.syntactic_dissonance_penalty(emitted_byte);
-        let t_reread = Instant::now();
-
-        // 3. ACTUAL READ PHASE: Perturb conceptual graph G with the real byte from the stream.
-        //    The mixer learns first, with the context (concept) it used to predict.
+        let scores = self.memory.component_scores(&self.memory.history);
+        let t_scores = Instant::now();
+        let potentials = Memory::mix_components(&scores, &self.memory.active_mix(&scores));
+        let predicted = argmax(&potentials);
         self.memory.update_mixer(&scores, &potentials, target_byte);
-        let (initial_surprise, compression_gain, _winning_concept) =
-            self.memory.read_byte(target_byte);
+        let t_mix = Instant::now();
+        self.memory.read_byte(target_byte);
         let t_read = Instant::now();
-
-        // 4. COMPUTE THE THREE VITAL DYNAMICS FORCES (Zero Backpropagation):
-        let mirror_cosine = self
-            .memory
-            .active_context
-            .cosine_similarity(&hypothetical_state)
-            .clamp(-1.0, 1.0);
-        let state_contradiction = if emitted_byte == target_byte {
-            0.0
-        } else {
-            (1.0 - mirror_cosine) * 0.5
-        };
-
-        let p_target = self.memory.empirical_byte_dist[target_byte as usize].max(1e-6);
-        let p_emitted = self.memory.empirical_byte_dist[emitted_byte as usize].max(1e-6);
-        let dist_divergence = ((p_target / p_emitted).ln().abs() * 0.15).clamp(0.0, 1.0);
-        let byte_mismatch = if emitted_byte == target_byte { 0.0 } else { 0.42 };
-
-        let friction_loss = (0.40 * state_contradiction
-            + 0.18 * dist_divergence
-            + byte_mismatch
-            + syntax_penalty)
-            .clamp(0.0, 1.0);
-
-        let curiosity_reward =
-            (initial_surprise * (0.35 + 0.65 * compression_gain) * 1.4).clamp(0.0, 1.0);
-
-        let semantic_alignment = if emitted_byte == target_byte {
-            1.0
-        } else {
-            mirror_cosine.max(0.0) * 0.45
-        };
-        let sync_reward =
-            (collapse.sync_order * (0.40 + 0.60 * semantic_alignment)).clamp(0.0, 1.0);
-
-        let plastic_gain = (0.45 + 0.85 * curiosity_reward + 1.15 * sync_reward).clamp(0.1, 2.5);
-
-        // 5. LOCAL PLASTIC UPDATE across all horizons and the per-word bridge
-        self.memory.apply_local_plasticity_full(
-            &pre_history,
-            target_byte,
-            emitted_byte,
-            &pre_read_state,
-            plastic_gain,
-            friction_loss,
-        );
+        self.memory.apply_table_plasticity(&pre_history, target_byte);
         let t_plastic = Instant::now();
 
-        self.chaos
-            .modulate_vital_forces(friction_loss, curiosity_reward, sync_reward);
-
-        let hit = if emitted_byte == target_byte { 1.0 } else { 0.0 };
-        self.ema_entropy = 0.98 * self.ema_entropy + 0.02 * collapse.branch_entropy;
-        self.ema_curiosity = 0.98 * self.ema_curiosity + 0.02 * curiosity_reward;
-        self.ema_friction = 0.98 * self.ema_friction + 0.02 * friction_loss;
-        self.ema_sync = 0.98 * self.ema_sync + 0.02 * sync_reward;
+        let bits = (nll_at(&potentials, target_byte, 1.0) / std::f64::consts::LN_2) as f32;
+        let hit = if predicted == target_byte { 1.0 } else { 0.0 };
         self.ema_accuracy = 0.99 * self.ema_accuracy + 0.01 * hit;
+        self.ema_bits = 0.999 * self.ema_bits + 0.001 * bits;
 
         if let Some(t) = self.timing.as_mut() {
             t.steps += 1;
-            t.swarm += (t_swarm - t_start).as_secs_f64();
-            t.reread += (t_reread - t_swarm).as_secs_f64();
-            t.read += (t_read - t_reread).as_secs_f64();
+            t.scores += (t_scores - t_start).as_secs_f64();
+            t.mix += (t_mix - t_scores).as_secs_f64();
+            t.read += (t_read - t_mix).as_secs_f64();
             t.plasticity += (t_plastic - t_read).as_secs_f64();
             t.total += t_start.elapsed().as_secs_f64();
         }
-
-        (emitted_byte, collapse.chain_candidates)
+        predicted
     }
 
     // -----------------------------------------------------------------------------------------
@@ -306,7 +243,7 @@ impl LogosTrainer {
         let mut write_window: Vec<u8> = Vec::with_capacity(self.config.window_len);
 
         println!("==========================================================================================");
-        println!("  PROJECT-LOGOS :: ENTRENAMIENTO (D=8192 | K=10 | Horizontes 1B..48B | Puente por palabra)");
+        println!("  LOGOS-CORTEX :: ENTRENAMIENTO (tablas 1B..48B | palabras | puente | mezcla `confianza`)");
         println!(
             "  Cerebro: '{}' | Ctrl+C guarda y sale",
             self.config.checkpoint_path.display()
@@ -348,7 +285,7 @@ impl LogosTrainer {
                 break;
             };
             for byte in sample.bytes() {
-                let (emitted, candidates) = self.step_mirror_cycle(byte);
+                let emitted = self.step(byte);
                 session_bytes += 1;
                 push_window(&mut read_window, byte, self.config.window_len);
                 push_window(&mut write_window, emitted, self.config.window_len);
@@ -360,7 +297,6 @@ impl LogosTrainer {
                         start.elapsed(),
                         &read_window,
                         &write_window,
-                        &candidates,
                     );
                 }
             }
@@ -371,15 +307,10 @@ impl LogosTrainer {
             }
         }
 
-        // No-Drop Law: the 10 chains are not saved, so absorb them before saving.
-        for k in 0..NUM_CHAINS {
-            let state = self.chaos.chains[k].state_hv.clone();
-            self.memory.absorb_discarded_state(&state, 0.0025);
-        }
         self.save_all(sources, session_bytes, start.elapsed())?;
         println!("==========================================================================================");
         println!(
-            "  Sesión terminada: {} bytes en {:.1} min | Total aprendido: {} bytes | Acierto espejo: {:.1}%",
+            "  Sesión terminada: {} bytes en {:.1} min | Total aprendido: {} bytes | Acierto: {:.1}%",
             session_bytes,
             start.elapsed().as_secs_f64() / 60.0,
             self.memory.total_steps_trained,
@@ -408,12 +339,13 @@ impl LogosTrainer {
         self.memory.learning_enabled = true;
         let mut readers: Vec<LogosTrainer> = (0..workers)
             .map(|k| {
-                let chaos = ChaosEngine::with_seed(seed as u128 + k as u128);
                 let mut memory = self.memory.clone();
                 // Readers share the context tables (read-only during a round) and write their
                 // changes to a log that is applied after the round.
                 memory.table_log = Some(TableLog::default());
-                LogosTrainer::new(self.config.clone(), memory, chaos)
+                let mut r = LogosTrainer::new(self.config.clone(), memory);
+                r.seed = seed.wrapping_add(k as u64);
+                r
             })
             .collect();
         // Small stand-in the readers hold while the merge needs the real tables to itself.
@@ -422,11 +354,11 @@ impl LogosTrainer {
         println!("==========================================================================================");
         match exact_round {
             Some(n) => println!(
-                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} bytes por lector; las muestras continúan entre rondas)",
+                "  LOGOS-CORTEX :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} bytes por lector; las muestras continúan entre rondas)",
                 workers, n
             ),
             None => println!(
-                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
+                "  LOGOS-CORTEX :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
                 workers,
                 round_bytes / 1024
             ),
@@ -522,7 +454,7 @@ impl LogosTrainer {
                                     if n % 4096 == 0 && stop_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    reader.step_mirror_cycle(byte);
+                                    reader.step(byte);
                                     n += 1;
                                 }
                                 n
@@ -547,7 +479,7 @@ impl LogosTrainer {
                 Arc::get_mut(&mut self.memory.tables)
                     .expect("las tablas siguen compartidas al fusionar")
                     .apply_logs(&log_refs);
-                let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
+                let refs: Vec<&Memory> = readers.iter().map(|r| &r.memory).collect();
                 self.memory.merge_learning(&refs, processed.iter().sum::<u64>());
                 for (r, mut log) in readers.iter_mut().zip(logs) {
                     log.clear();
@@ -560,10 +492,7 @@ impl LogosTrainer {
             merge_time += t_merge.elapsed().as_secs_f64();
 
             let n = workers as f32;
-            self.ema_entropy = readers.iter().map(|r| r.ema_entropy).sum::<f32>() / n;
-            self.ema_curiosity = readers.iter().map(|r| r.ema_curiosity).sum::<f32>() / n;
-            self.ema_friction = readers.iter().map(|r| r.ema_friction).sum::<f32>() / n;
-            self.ema_sync = readers.iter().map(|r| r.ema_sync).sum::<f32>() / n;
+            self.ema_bits = readers.iter().map(|r| r.ema_bits).sum::<f32>() / n;
             self.ema_accuracy = readers.iter().map(|r| r.ema_accuracy).sum::<f32>() / n;
 
             if session_bytes >= next_telemetry {
@@ -571,15 +500,12 @@ impl LogosTrainer {
                 let elapsed = start.elapsed().as_secs_f64().max(1e-6);
                 let probe = readers[0].generate(None, 60, true);
                 println!(
-                    "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s | fusión {:.0}% del tiempo] H_swarm: {:.3} | R_cur: {:.3} | L_fric: {:.3} | R_sync: {:.3} | Acierto: {:>4.1}%",
+                    "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s | fusión {:.0}% del tiempo] BPB (entrenando): {:.3} | Acierto: {:>4.1}%",
                     session_bytes,
                     self.memory.total_steps_trained,
                     session_bytes as f64 / elapsed,
                     100.0 * merge_time / elapsed,
-                    self.ema_entropy,
-                    self.ema_curiosity,
-                    self.ema_friction,
-                    self.ema_sync,
+                    self.ema_bits,
                     self.ema_accuracy * 100.0
                 );
                 println!("  └─ CONTINÚA (lector 1): \"{}\"", visible(probe.as_bytes()));
@@ -591,19 +517,8 @@ impl LogosTrainer {
             }
         }
 
-        // No-Drop Law: reader 1 continues as the saved stream; the other readers' stream
-        // states and every reader's 10 chains are absorbed into the inertial field.
-        for (k, reader) in readers.iter().enumerate() {
-            if k == 0 {
-                self.memory.adopt_stream_state(&reader.memory);
-            } else {
-                self.memory.absorb_discarded_state(&reader.memory.active_context, 0.0025);
-                self.memory.absorb_discarded_state(&reader.memory.ngram_trace, 0.0025);
-            }
-            for chain in reader.chaos.chains.iter() {
-                self.memory.absorb_discarded_state(&chain.state_hv, 0.0025);
-            }
-        }
+        // Reader 1 continues as the saved stream.
+        self.memory.adopt_stream_state(&readers[0].memory);
         self.save_all(sources, session_bytes, start.elapsed())?;
         let elapsed = start.elapsed().as_secs_f64().max(1e-6);
         println!("==========================================================================================");
@@ -636,40 +551,20 @@ impl LogosTrainer {
         Ok(())
     }
 
-    fn print_telemetry(
-        &mut self,
-        session_bytes: u64,
-        elapsed: Duration,
-        read_window: &[u8],
-        write_window: &[u8],
-        candidates: &[u8; NUM_CHAINS],
-    ) {
+    fn print_telemetry(&mut self, session_bytes: u64, elapsed: Duration, read_window: &[u8], write_window: &[u8]) {
         let bps = session_bytes as f64 / elapsed.as_secs_f64().max(1e-6);
-        let device_energy = self.memory.compute_tensor_concept_energy().unwrap_or(0.0);
-        let candidates_str: String = candidates.iter().map(|&b| printable(b)).collect();
         // Probe: let the model continue the bytes it is reading right now.
         let probe = self.generate(None, 60, true);
-
         println!(
-            "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s] H_swarm: {:.3} | R_cur: {:.3} | L_fric: {:.3} | R_sync: {:.3} | Acierto: {:>4.1}%",
+            "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s] BPB (entrenando): {:.3} | Acierto: {:>4.1}%",
             session_bytes,
             self.memory.total_steps_trained,
             bps,
-            self.ema_entropy,
-            self.ema_curiosity,
-            self.ema_friction,
-            self.ema_sync,
+            self.ema_bits,
             self.ema_accuracy * 100.0,
         );
-        println!(
-            "  ├─ Campo No-Drop: {:>6.2} (fantasmas {:>10}) | Resonancia Candle: {:.4} | 10 ramas: [{}]",
-            self.memory.global_inertial_field.norm(),
-            self.memory.absorbed_ghost_states,
-            device_energy,
-            candidates_str
-        );
         println!("  ├─ LEE      (X)  : \"{}\"", visible(read_window));
-        println!("  ├─ ESCRIBE  (X̂)  : \"{}\"", visible(write_window));
+        println!("  ├─ PREDICE  (X̂)  : \"{}\"", visible(write_window));
         println!("  └─ CONTINÚA      : \"{}\"", visible(probe.as_bytes()));
     }
 
@@ -684,16 +579,12 @@ impl LogosTrainer {
         {
             let _ = writeln!(
                 f,
-                "[total {:>11} | sesión {:>10} bytes en {:>6.1} min] Acierto: {:>5.1}% | H_swarm: {:.3} | R_cur: {:.3} | L_fric: {:.3} | R_sync: {:.3} | Fantasmas: {}",
+                "[total {:>11} | sesión {:>10} bytes en {:>6.1} min] Acierto: {:>5.1}% | BPB (entrenando): {:.3}",
                 self.memory.total_steps_trained,
                 session_bytes,
                 elapsed.as_secs_f64() / 60.0,
                 self.ema_accuracy * 100.0,
-                self.ema_entropy,
-                self.ema_curiosity,
-                self.ema_friction,
-                self.ema_sync,
-                self.memory.absorbed_ghost_states
+                self.ema_bits
             );
         }
     }
@@ -710,7 +601,8 @@ impl LogosTrainer {
     /// bits per byte never see their own fitting data.
     pub fn evaluate(&mut self, sources: &mut [WeightedSource], samples_per_source: usize) -> Result<()> {
         self.memory.learning_enabled = false;
-        let n_cfg = ABLATIONS.len();
+        let cfg_names = self.eval_configs();
+        let n_cfg = cfg_names.len();
 
         // Collect held-out samples: even ones calibrate the temperature, odd ones are reported.
         let mut calib: Vec<Vec<String>> = Vec::new();
@@ -739,18 +631,15 @@ impl LogosTrainer {
         let mut stored: Vec<Vec<([f32; BYTE_VOCAB], u8)>> = vec![Vec::new(); n_cfg];
         for samples in &calib {
             let mut budget = CALIBRATION_BYTES_PER_SOURCE;
-            for sample in samples {
+            let recs: Vec<Vec<EvalRecord>> = samples.par_iter().map(|smp| self.sample_records(smp)).collect();
+            for r in recs.iter().flatten() {
                 if budget == 0 {
                     break;
                 }
-                self.walk_sample(sample, |_, pots, target, _, _| {
-                    if budget > 0 {
-                        for (k, p) in pots.iter().enumerate() {
-                            stored[k].push((*p, target));
-                        }
-                        budget -= 1;
-                    }
-                });
+                for (k, p) in r.pots.iter().enumerate() {
+                    stored[k].push((*p, r.target));
+                }
+                budget -= 1;
             }
         }
         let temps: Vec<f64> = stored.par_iter().map(|data| fit_temperature(data)).collect();
@@ -765,8 +654,8 @@ impl LogosTrainer {
         println!("  separado: no sabe nada del entrenamiento; el modelo debería superarlo con holgura.");
         println!("==========================================================================================");
         println!(
-            "  {:<18} {:>8} | {:>9} {:>9} | {:>8} {:>8} {:>9}",
-            "dataset", "bytes", "BPB", "BPB gzip", "argmax", "enjambre", "constante"
+            "  {:<18} {:>8} | {:>9} {:>9} | {:>8} {:>9}",
+            "dataset", "bytes", "BPB", "BPB gzip", "argmax", "constante"
         );
         let mut grand = EvalAcc::new(n_cfg);
         // Per dataset: bytes where each sparse table had the context (4..48 B over all bytes,
@@ -776,8 +665,11 @@ impl LogosTrainer {
             let mut acc = EvalAcc::new(n_cfg);
             let mut hit_counts = [0u64; 8];
             let constant_byte = argmax(&self.memory.empirical_byte_dist);
-            for sample in &report[si] {
-                self.walk_sample(sample, |predicted, pots, target, in_answer, hits| {
+            let recs: Vec<Vec<EvalRecord>> = report[si].par_iter().map(|smp| self.sample_records(smp)).collect();
+            for r in recs.iter().flatten() {
+                {
+                    let (pots, target, in_answer, hits) = (&r.pots, r.target, r.in_answer, r.hits);
+                    let predicted = argmax(&pots[0]);
                     acc.bytes += 1;
                     for (h, &x) in hit_counts.iter_mut().zip(hits.iter()) {
                         *h += x as u64;
@@ -795,18 +687,17 @@ impl LogosTrainer {
                             acc.answer_nll[k] += nll;
                         }
                     }
-                });
+                }
             }
             // Each sample compressed on its own, as the model also reads each one from scratch.
             acc.gzip_bits = report[si].iter().map(|smp| deflate_bits(smp.as_bytes())).sum();
             println!(
-                "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>7.1}% {:>8.1}%",
+                "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>8.1}%",
                 ws.source.name,
                 acc.bytes,
                 acc.bpb(0),
                 acc.gzip_bits / acc.bytes.max(1) as f64,
                 acc.pct(acc.argmax_hits[0]),
-                acc.pct(acc.swarm_hits),
                 acc.pct(acc.constant_hits)
             );
             found.push((ws.source.name.clone(), hit_counts, acc.bytes, acc.answer_bytes));
@@ -814,13 +705,12 @@ impl LogosTrainer {
         }
         println!("------------------------------------------------------------------------------------------");
         println!(
-            "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>7.1}% {:>8.1}%",
+            "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>8.1}%",
             "TOTAL",
             grand.bytes,
             grand.bpb(0),
             grand.gzip_bits / grand.bytes.max(1) as f64,
             grand.pct(grand.argmax_hits[0]),
-            grand.pct(grand.swarm_hits),
             grand.pct(grand.constant_hits)
         );
 
@@ -845,14 +735,14 @@ impl LogosTrainer {
             );
         }
 
-        println!("\n  ABLACIÓN (mismo cerebro, se apaga un componente al predecir; BPB total y en respuestas)");
+        println!("\n  ABLACIÓN (mismo cerebro; BPB total y en respuestas; Δ respecto a la primera fila)");
         println!(
-            "  {:<14} {:>7} {:>9} {:>9} {:>10} {:>9}",
+            "  {:<22} {:>7} {:>9} {:>9} {:>10} {:>9}",
             "config", "temp", "BPB", "Δ", "BPB resp.", "Δ resp."
         );
-        for (k, (name, _)) in ABLATIONS.iter().enumerate() {
+        for (k, name) in cfg_names.iter().enumerate() {
             println!(
-                "  {:<14} {:>7.3} {:>9.3} {:>+9.3} {:>10.3} {:>+9.3}",
+                "  {:<22} {:>7.3} {:>9.3} {:>+9.3} {:>10.3} {:>+9.3}",
                 name,
                 temps[k],
                 grand.bpb(k),
@@ -861,24 +751,7 @@ impl LogosTrainer {
                 grand.answer_bpb(k) - grand.answer_bpb(0)
             );
         }
-        println!("  (Δ positivo = el componente apagado sí aportaba; Δ ≈ 0 = no aporta.)");
-        let wins = &self.memory.concept_wins;
-        let total_wins: u64 = wins.iter().sum();
-        let used = wins.iter().filter(|&&w| w > 0).count();
-        let entropy: f64 = wins
-            .iter()
-            .filter(|&&w| w > 0)
-            .map(|&w| {
-                let p = w as f64 / total_wins.max(1) as f64;
-                -p * p.ln()
-            })
-            .sum();
-        println!(
-            "  Nodos conceptuales durante la evaluación: {} de {} ganaron alguna vez; equivalentes en uso: {:.1}",
-            used,
-            wins.len(),
-            entropy.exp()
-        );
+        println!("  (Δ positivo = lo que se quitó sí aportaba; Δ ≈ 0 = no aporta.)");
         let occ: Vec<String> = self
             .memory
             .tables
@@ -889,9 +762,6 @@ impl LogosTrainer {
             })
             .collect();
         println!("  Ocupación de las tablas dispersas: {}", occ.join(" | "));
-        println!(
-            "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
-        );
         let names: Vec<String> = sources.iter().map(|ws| ws.source.name.clone()).collect();
         self.generation_report(&names, &report, temps[0] as f32);
         Ok(())
@@ -900,7 +770,6 @@ impl LogosTrainer {
     /// Answers every held-out question with several decodings and measures the answers
     /// against the real ones (see [`GenAcc`]).
     fn generation_report(&mut self, names: &[String], report: &[Vec<String>], fitted_temp: f32) {
-        let saved_temp = self.sample_temperature;
         println!("\n  GENERACIÓN: respuestas a las preguntas reservadas (hasta {} bytes cada una)", GEN_EVAL_LEN);
         println!("  fin = cómo terminó (byte de fin / empezó otro turno ' R: ' o ' P: ' / llegó al límite);");
         println!("  idioma = mismo idioma que la respuesta real; F1 = palabras de contenido en común con ella;");
@@ -911,25 +780,37 @@ impl LogosTrainer {
         );
         let mut examples: Vec<String> = Vec::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
-            self.sample_temperature = factor * fitted_temp;
             let label = if factor == 0.0 {
                 "voraz".to_string()
             } else {
                 format!("muestreo T={:.2} (×{:.1})", factor * fitted_temp, factor)
             };
             let mut acc = GenAcc::default();
+            let temperature = factor * fitted_temp;
             for (si, samples) in report.iter().enumerate() {
-                let mut first = true;
-                for sample in samples {
-                    let Some(idx) = sample.find(" R: ") else { continue };
-                    let question = sample[..idx].trim_start_matches("P: ").to_string();
-                    let reference = sample[idx + 4..].trim_end_matches(char::from(END_OF_SAMPLE));
-                    self.read_input(&format!("P: {} R: ", question));
-                    let (bytes, reason) = self.generate_bytes(Some(&question), GEN_EVAL_LEN, true);
+                let qa: Vec<(String, &str)> = samples
+                    .iter()
+                    .filter_map(|sample| {
+                        let idx = sample.find(" R: ")?;
+                        let question = sample[..idx].trim_start_matches("P: ").to_string();
+                        Some((question, sample[idx + 4..].trim_end_matches(char::from(END_OF_SAMPLE))))
+                    })
+                    .collect();
+                let answers: Vec<(Vec<u8>, StopReason)> = qa
+                    .par_iter()
+                    .map(|(question, _)| {
+                        let mut mem = self.memory.clone();
+                        let mut st = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
+                        let cx = self.cortex.as_ref().zip(st.as_mut());
+                        let mut cx = cx;
+                        read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
+                        generate_answer(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), GEN_EVAL_LEN, true, temperature, self.seed)
+                    })
+                    .collect();
+                for (k, ((question, reference), (bytes, reason))) in qa.iter().zip(answers).enumerate() {
                     let answer = String::from_utf8_lossy(&bytes).into_owned();
                     acc.add(&answer, reference, reason);
-                    if first {
-                        first = false;
+                    if k == 0 {
                         let short: String = answer.trim().chars().take(150).collect();
                         let q: String = question.chars().take(70).collect();
                         examples.push(format!("  [{}] {} | {}\n      → {}", label, names[si], q, short.replace('\n', " ")));
@@ -960,78 +841,97 @@ impl LogosTrainer {
                 println!("{}", e);
             }
         }
-        self.sample_temperature = saved_temp;
     }
 
-    /// Reads one held-out sample byte by byte. Before each byte, `f` receives the swarm's
-    /// prediction, the potentials of every ablation configuration, the true byte, and whether
-    /// the byte belongs to an answer (`R: ...`).
-    fn walk_sample<F>(&mut self, sample: &str, mut f: F)
-    where
-        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 8]),
-    {
-        self.memory.reset_stream_state();
-        self.memory.read_byte(END_OF_SAMPLE);
-        let mut pots = vec![[0.0f32; BYTE_VOCAB]; ABLATIONS.len()];
-        for target in sample.bytes() {
-            let prev = self.memory.prev_byte;
-            let in_answer = self.memory.in_response_segment;
-            let scores = self.memory.component_scores(
-                &self.memory.active_context,
-                &self.memory.global_inertial_field,
-                &self.memory.history,
-            );
-            for (k, (_, off)) in ABLATIONS.iter().enumerate() {
-                let mut w = self.memory.active_mix(&scores);
-                for &i in off.iter() {
-                    w[i] = 0.0;
-                }
-                pots[k] = HdcMemory::mix_components(&scores, &w);
-            }
-            let predicted = self.chaos.step_and_collapse(prev, &mut self.memory).emitted_byte;
-            f(predicted, &pots, target, in_answer, scores.hits);
-            self.memory.read_byte(target);
+    /// Names of the configurations `evaluar` compares (first row = the model itself).
+    fn eval_configs(&self) -> Vec<String> {
+        match &self.cortex {
+            Some(_) => CORTEX_CONFIGS.iter().map(|s| s.to_string()).collect(),
+            None => ABLATIONS.iter().map(|(n, _)| n.to_string()).collect(),
         }
     }
 
-    /// Times each phase of the mirror cycle on `data` (after `warmup` bytes) and prints a table.
+    /// Reads one held-out sample byte by byte (on a copy of the stream state, so samples can
+    /// run in parallel). Before each byte it records the potentials of every configuration of
+    /// [`Self::eval_configs`], the true byte, whether it belongs to an answer and which sparse
+    /// tables had the context.
+    fn sample_records(&self, sample: &str) -> Vec<EvalRecord> {
+        let mut mem = self.memory.clone();
+        mem.learning_enabled = false;
+        mem.table_log = None;
+        mem.reset_stream_state();
+        mem.read_byte(END_OF_SAMPLE);
+        let mut out = Vec::with_capacity(sample.len());
+        match &self.cortex {
+            None => {
+                for target in sample.bytes() {
+                    let in_answer = mem.in_response_segment;
+                    let scores = mem.component_scores(&mem.history);
+                    let pots = ABLATIONS
+                        .iter()
+                        .map(|(_, off)| {
+                            let mut w = mem.active_mix(&scores);
+                            for &i in off.iter() {
+                                w[i] = 0.0;
+                            }
+                            Memory::mix_components(&scores, &w)
+                        })
+                        .collect();
+                    out.push(EvalRecord { pots, target, in_answer, hits: scores.hits });
+                    mem.read_byte(target);
+                }
+            }
+            Some(cx) => {
+                let dims = cx.dims();
+                let (mut st, mut st_drop) = (CortexState::new(dims), CortexState::new(dims));
+                let mut feat = vec![0.0f32; dims.f];
+                let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
+                for target in sample.bytes() {
+                    let in_answer = mem.in_response_segment;
+                    let scores = mem.component_scores(&mem.history);
+                    let mix = Memory::mix_components(&scores, &mem.active_mix(&scores));
+                    let mut w = mem.active_mix(&scores);
+                    for i in [4, 5, 6] {
+                        w[i] = 0.0;
+                    }
+                    let mix_short = Memory::mix_components(&scores, &w);
+                    let (prev, flags) = crate::cortex::step_inputs(&scores, &mem, &mut feat, &mut logp);
+                    let (full, own) = cx.step_full(&mut st, prev, &feat, &logp, flags);
+                    let mut dropped = scores.clone();
+                    crate::cortex::drop_long_contexts(&mut dropped, in_answer);
+                    crate::cortex::step_inputs(&dropped, &mem, &mut feat, &mut logp);
+                    let (full_drop, _) = cx.step_full(&mut st_drop, prev, &feat, &logp, flags);
+                    out.push(EvalRecord { pots: vec![full, full_drop, own, mix, mix_short], target, in_answer, hits: scores.hits });
+                    mem.read_byte(target);
+                }
+            }
+        }
+        out
+    }
+
+    /// Times each part of a training step on `data` (after `warmup` bytes) and prints a table.
     pub fn benchmark(&mut self, data: &[u8], warmup: usize) {
         for &b in data.iter().take(warmup) {
-            self.step_mirror_cycle(b);
+            self.step(b);
         }
         self.timing = Some(StepTiming::default());
         let wall = Instant::now();
         for &b in data.iter().skip(warmup) {
-            self.step_mirror_cycle(b);
+            self.step(b);
         }
         let wall = wall.elapsed().as_secs_f64();
         let t = self.timing.take().unwrap_or_default();
-
-        // The projection runs inside the swarm; time it on its own for the breakdown.
-        let reps = 300usize;
-        let p0 = Instant::now();
-        for _ in 0..reps {
-            let p = self.memory.project_state_to_byte_potentials(
-                &self.memory.active_context,
-                self.memory.prev2_byte,
-                self.memory.prev_byte,
-            );
-            std::hint::black_box(p);
-        }
-        let proj = p0.elapsed().as_secs_f64() / reps as f64;
-
         let n = t.steps.max(1) as f64;
         let us = |x: f64| x / n * 1e6;
-        let other = t.total - t.swarm - t.reread - t.read - t.plasticity;
+        let other = t.total - t.scores - t.mix - t.read - t.plasticity;
         println!("==========================================================================================");
         println!("  MEDICIÓN DE VELOCIDAD ({} bytes medidos tras {} de calentamiento)", t.steps, warmup);
         println!("==========================================================================================");
-        println!("  lectura (read_byte)            {:>9.1} µs/byte", us(t.read));
-        println!("  enjambre de 10 cadenas         {:>9.1} µs/byte", us(t.swarm));
-        println!("    └─ de ello, la proyección    {:>9.1} µs/byte (medida aparte)", proj * 1e6);
-        println!("  re-lectura hipotética          {:>9.1} µs/byte", us(t.reread));
-        println!("  plasticidad                    {:>9.1} µs/byte", us(t.plasticity));
-        println!("  resto (fuerzas vitales, EMA)   {:>9.1} µs/byte", us(other));
+        println!("  lectura de tablas y puente     {:>9.1} µs/byte", us(t.scores));
+        println!("  mezcla y mezclador             {:>9.1} µs/byte", us(t.mix));
+        println!("  lectura del byte (estado)      {:>9.1} µs/byte", us(t.read));
+        println!("  aprendizaje de las tablas      {:>9.1} µs/byte", us(t.plasticity));
+        println!("  resto                          {:>9.1} µs/byte", us(other));
         println!("  ---------------------------------------------");
         println!("  TOTAL                          {:>9.1} µs/byte", us(t.total));
         println!(
@@ -1041,257 +941,45 @@ impl LogosTrainer {
         );
     }
 
-    /// Cost per byte of the part of the cycle that stays on the CPU in a GPU-hybrid training:
-    /// context tables, bridge and word tables (`component_scores` without the HDC readout), the
-    /// mix and the mixer update, and the table plasticity. Returns µs per byte.
-    pub fn benchmark_cpu_side(&mut self, data: &[u8], warmup: usize) -> f64 {
-        for &b in data.iter().take(warmup) {
-            self.step_mirror_cycle(b);
-        }
-        self.timing = Some(StepTiming::default());
-        let (mut t_scores, mut t_hdc, mut t_mix) = (0.0f64, 0.0f64, 0.0f64);
-        let mut n = 0usize;
-        for &x in data.iter().skip(warmup) {
-            let m = &self.memory;
-            let t0 = Instant::now();
-            let scores = m.component_scores(&m.active_context, &m.global_inertial_field, &m.history);
-            let t1 = Instant::now();
-            let h = m.hdc_readout(&m.active_context, &m.global_inertial_field);
-            std::hint::black_box(h);
-            let t2 = Instant::now();
-            let pot = HdcMemory::mix_components(&scores, &m.active_mix(&scores));
-            let mut probe = scores.clone();
-            probe.c[0][0] += 0.0;
-            std::hint::black_box((&pot, &probe));
-            let t3 = Instant::now();
-            t_scores += (t1 - t0).as_secs_f64();
-            t_hdc += (t2 - t1).as_secs_f64();
-            t_mix += (t3 - t2).as_secs_f64();
-            self.step_mirror_cycle(x);
-            n += 1;
-        }
-        let t = self.timing.take().unwrap_or_default();
-        let per = |x: f64| x / n.max(1) as f64 * 1e6;
-        // update_mixer costs about as much as one mix (11-13 x 256 multiply-adds + a softmax).
-        let cpu = per(t_scores) - per(t_hdc) + 2.0 * per(t_mix) + per(t.plasticity);
-        println!("  CPU por byte y flujo: tablas y puentes {:.1} µs (sin la lectura HDC de {:.1} µs), mezcla y mezclador {:.1} µs, plasticidad de las tablas {:.1} µs -> {:.1} µs",
-            per(t_scores) - per(t_hdc), per(t_hdc), 2.0 * per(t_mix), per(t.plasticity), cpu);
-        cpu
-    }
-
     // -----------------------------------------------------------------------------------------
     // Generation
     // -----------------------------------------------------------------------------------------
 
     /// Reads `input` (prefixed by an end-of-sample byte, exactly as samples look during
-    /// training) through the swarm + HDC memory without learning from it.
-    fn read_input(&mut self, input: &str) -> (f32, f32, f32, usize) {
-        self.memory.learning_enabled = false;
-        self.memory.reset_stream_state();
-        let mut total_surprise = 0.0f32;
-        let mut total_sync = 0.0f32;
-        let mut total_entropy = 0.0f32;
-        let mut winning_concept = 0usize;
-        let bytes: Vec<u8> = std::iter::once(END_OF_SAMPLE).chain(input.bytes()).collect();
-        for &b in &bytes {
-            let prev = self.memory.prev_byte;
-            let collapse = self.chaos.step_and_collapse(prev, &mut self.memory);
-            let (surprise, _gain, node) = self.memory.read_byte(b);
-            total_surprise += surprise;
-            total_sync += collapse.sync_order;
-            total_entropy += collapse.branch_entropy;
-            winning_concept = node;
-        }
-        let n = bytes.len() as f32;
-        (
-            total_surprise / n,
-            total_sync / n,
-            total_entropy / n,
-            winning_concept,
-        )
+    /// training) without learning from it; with a cortex, its state follows the input.
+    fn read_input(&mut self, input: &str) {
+        self.cortex_state = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
+        let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
+        read_input_into(&mut self.memory, cx, input);
     }
 
-    /// Generates up to `max_len` bytes from the current memory state, choosing at every step the
-    /// byte with the strongest learned potential plus the 10-chain phase interference.
-    /// Stops early when the model itself emits the end-of-sample byte (if `stop_at_end`).
-    /// `prompt_text` (if any) adds an intent hypervector to the anchor that steers generation.
-    pub fn generate(&mut self, prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> String {
-        let (bytes, _) = self.generate_bytes(prompt_text, max_len, stop_at_end);
+    /// Generates up to `max_len` bytes from the current state (see [`generate_answer`]).
+    pub fn generate(&mut self, _prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> String {
+        let (bytes, _) = self.generate_bytes(None, max_len, stop_at_end);
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Like [`Self::generate`], returning the raw bytes and why generation stopped.
-    ///
-    /// Each byte: the learned potentials, minus the anti-loop penalty, plus the 10-chain phase
-    /// interference. With `sample_temperature` 0 the strongest wins (greedy); above 0 a byte is
-    /// drawn with probability proportional to exp(wave / T), the uniform number coming from the
-    /// chains' phases (deterministic, no `rand`). With `stop_at_end`, generation also ends when
-    /// the model writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the
-    /// marker is not part of the answer.
-    pub fn generate_bytes(
-        &mut self,
-        prompt_text: Option<&str>,
-        max_len: usize,
-        stop_at_end: bool,
-    ) -> (Vec<u8>, StopReason) {
-        let snapshot = GenerationSnapshot {
-            conv_history: self.memory.conv_history,
-            brace_depth: self.memory.brace_depth,
-            paren_depth: self.memory.paren_depth,
-            bracket_depth: self.memory.bracket_depth,
-        };
-
-        let mut prompt_anchor = self.memory.active_context.clone();
-        if let Some(text) = prompt_text {
-            let intent_hv = self.memory.encode_intent_hypervector(text);
-            prompt_anchor.bundle_weighted(&intent_hv, 0.65, 0.35);
+    pub fn generate_bytes(&mut self, _prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> (Vec<u8>, StopReason) {
+        if self.cortex.is_some() && self.cortex_state.is_none() {
+            self.cortex_state = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
         }
-
-        let mut out_bytes: Vec<u8> = Vec::with_capacity(max_len);
-        let mut reason = StopReason::Length;
-        let mut probe_history = self.memory.history;
-        let mut probe_state = self.memory.active_context.clone();
-        let mut probe_ngram = self.memory.ngram_trace.clone();
-        let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
-        let concept_seed = self.memory.history.iter().map(|&b| b as usize).sum::<usize>();
-        let temperature = self.sample_temperature;
-        let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
-        let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
-
-        for step in 0..max_len {
-            let potentials =
-                self.memory
-                    .project_state_open_ended(&probe_state, &prompt_anchor, &probe_history);
-            let dodeca_bucket =
-                crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
-            let prev_b = probe_history[HISTORY_LEN - 1];
-
-            // Anti-loop penalty, relative to the scale of the potentials so it works whatever
-            // the learned mixing weights are: half the gap between the best and the mean
-            // candidate, once per earlier time this byte followed the same 12-byte context.
-            let max_p = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-            let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
-            let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
-
-            let mut best_b = b' ';
-            let mut best_score = f32::NEG_INFINITY;
-            for (b, &base_p) in potentials.iter().enumerate() {
-                let cand = b as u8;
-                waves[b] = f32::NEG_INFINITY;
-                // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
-                if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
-                    continue;
-                }
-                let mut wave = base_p;
-                if cand != b' ' && cand != b'\n' {
-                    let repeats = recent_dodecagrams
-                        .iter()
-                        .filter(|&&(past_bucket, past_b)| {
-                            past_bucket == dodeca_bucket && past_b == cand
-                        })
-                        .count();
-                    wave -= repeat_penalty * repeats as f32;
-                }
-                for ch in self.chaos.chains.iter() {
-                    wave += ((ch.phase_angle + (step as f64) * 0.43 + (b as f64) * 0.09).cos()
-                        as f32)
-                        * 0.035;
-                }
-                waves[b] = wave;
-                if wave > best_score {
-                    best_score = wave;
-                    best_b = cand;
-                }
-            }
-
-            let chosen = if temperature > 0.0 {
-                let u = self.chaos_uniform(step as u64, stream_hash);
-                sample_from_waves(&waves, best_score, temperature, u)
-            } else {
-                best_b
-            };
-
-            // NO-DROP LAW: the strongest candidate that was not emitted is absorbed.
-            let mut runner_up_b = b' ';
-            let mut runner_score = f32::NEG_INFINITY;
-            for (b, &w) in waves.iter().enumerate() {
-                if b as u8 != chosen && w > runner_score {
-                    runner_score = w;
-                    runner_up_b = b as u8;
-                }
-            }
-            self.memory.absorb_discarded_byte(runner_up_b, 0.0015);
-
-            if chosen == END_OF_SAMPLE && stop_at_end {
-                reason = StopReason::EndByte;
-                break;
-            }
-            let best_b = chosen;
-            self.memory.update_delimiter_depth(best_b);
-            self.memory.advance_generation_cursor(best_b);
-            out_bytes.push(best_b);
-            stream_hash = (stream_hash ^ best_b as u64).wrapping_mul(0x0000_0100_0000_01B3);
-            recent_dodecagrams.push((dodeca_bucket, best_b));
-
-            if stop_at_end && ends_with_protocol_marker(&out_bytes) {
-                out_bytes.truncate(out_bytes.len() - 4);
-                reason = StopReason::Marker;
-                break;
-            }
-
-            let byte_hv = &self.memory.byte_basis[best_b as usize];
-            let prev_hv = &self.memory.byte_basis[prev_b as usize];
-            let digram_hv = prev_hv.bind_permuted(byte_hv, 1);
-            probe_ngram = probe_ngram.bind_permuted(byte_hv, 3);
-            probe_ngram.bundle_weighted(&digram_hv, 0.72, 0.28);
-
-            let concept_ref = &self.memory.concept_nodes[(concept_seed + step) % NUM_CONCEPTS];
-            for i in 0..HDC_DIM {
-                let v = 0.58 * probe_state.data[i]
-                    + 0.28 * probe_ngram.data[i]
-                    + 0.08 * self.memory.global_inertial_field.data[i]
-                    + 0.06 * concept_ref.data[i];
-                probe_state.data[i] = v / (1.0 + v.abs() * 0.35);
-            }
-            probe_history.copy_within(1..HISTORY_LEN, 0);
-            probe_history[HISTORY_LEN - 1] = best_b;
-        }
-
-        self.memory.conv_history = snapshot.conv_history;
-        self.memory.brace_depth = snapshot.brace_depth;
-        self.memory.paren_depth = snapshot.paren_depth;
-        self.memory.bracket_depth = snapshot.bracket_depth;
-
-        (out_bytes, reason)
-    }
-
-    /// Uniform number in [0, 1) from the phases of the 10 chains, the step and the bytes
-    /// generated so far (deterministic: same seed and prompt, same answer).
-    fn chaos_uniform(&self, step: u64, stream_hash: u64) -> f64 {
-        let mut z = stream_hash ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for ch in self.chaos.chains.iter() {
-            z ^= ch.phase_angle.to_bits();
-            z = splitmix64(z);
-        }
-        (z >> 11) as f64 / (1u64 << 53) as f64
+        let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
+        generate_answer(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed)
     }
 
     /// Answers a question: reads `P: <pregunta> R: ` and generates until the model ends the turn.
     pub fn answer(&mut self, question: &str, max_len: usize, show_details: bool) -> Result<String> {
         let question = crate::datasets::collapse_whitespace(question);
         let input = format!("P: {} R: ", question);
-        let (surprise, sync, entropy, node) = self.read_input(&input);
+        self.read_input(&input);
 
         if show_details {
             let weights = self.memory.prompt_word_weights();
             println!(
-                "  · palabras clave: {} de {} conocidas | sync {:.0}% | entropía {:.3} | sorpresa {:.3} | nodo #{}",
+                "  · palabras clave: {} de {} conocidas",
                 weights.len(),
-                self.memory.prompt_words.len(),
-                sync * 100.0,
-                entropy,
-                surprise,
-                node
+                self.memory.prompt_words.len()
             );
             if weights.is_empty() {
                 println!("  · ninguna palabra de la pregunta apareció en el entrenamiento: responde solo con n-gramas");
@@ -1413,16 +1101,168 @@ pub(crate) fn next_mixed_sample(
     Ok(None)
 }
 
-/// Ablation configurations: name and the components switched off.
-const ABLATIONS: [(&str, &[usize]); 8] = [
+/// Reads `input` after an end-of-sample byte into `mem` (and the cortex state, if any),
+/// without learning.
+pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut CortexState)>, input: &str) {
+    mem.learning_enabled = false;
+    mem.reset_stream_state();
+    mem.read_byte(END_OF_SAMPLE);
+    let (mut feat, mut logp) = match &cx {
+        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB]),
+        None => (Vec::new(), Vec::new()),
+    };
+    for b in input.bytes() {
+        if let Some((c, st)) = cx.as_mut() {
+            let scores = mem.component_scores(&mem.history);
+            let (prev, flags) = crate::cortex::step_inputs(&scores, mem, &mut feat, &mut logp);
+            c.step(st, prev, &feat, &logp, flags);
+        }
+        mem.read_byte(b);
+    }
+}
+
+/// Generates up to `max_len` bytes after what `mem` (and the cortex state) has read.
+///
+/// Each byte: the model's potentials (the cortex logits, or the tables' mixed potentials
+/// without a cortex) minus the anti-loop penalty. With `temperature` 0 the strongest wins
+/// (greedy); above 0 a byte is drawn with probability proportional to exp(wave / T), the
+/// uniform number coming from SplitMix64 over the seed, the step and the bytes generated so
+/// far (deterministic, no `rand`). With `stop_at_end`, generation also ends when the model
+/// writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the marker is
+/// not part of the answer.
+pub(crate) fn generate_answer(
+    mem: &mut Memory,
+    mut cx: Option<(&Cortex, &mut CortexState)>,
+    max_len: usize,
+    stop_at_end: bool,
+    temperature: f32,
+    seed: u64,
+) -> (Vec<u8>, StopReason) {
+    let snapshot = GenerationSnapshot {
+        conv_history: mem.conv_history,
+        brace_depth: mem.brace_depth,
+        paren_depth: mem.paren_depth,
+        bracket_depth: mem.bracket_depth,
+    };
+    let (mut feat, mut logp) = match &cx {
+        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB]),
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut out_bytes: Vec<u8> = Vec::with_capacity(max_len);
+    let mut reason = StopReason::Length;
+    let mut probe_history = mem.history;
+    let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
+    let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
+    let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+
+    for step in 0..max_len {
+        let potentials = match cx.as_mut() {
+            Some((c, st)) => {
+                let scores = mem.component_scores(&probe_history);
+                crate::cortex::table_features(&scores, mem, &mut feat);
+                crate::cortex::table_logp(&scores, &mut logp);
+                let prev = probe_history[HISTORY_LEN - 1];
+                let mut flags = crate::cortex::FLAG_VALID;
+                if prev == END_OF_SAMPLE {
+                    flags |= crate::cortex::FLAG_RESET;
+                }
+                if mem.in_prompt_segment {
+                    flags |= crate::cortex::FLAG_PROMPT;
+                }
+                if mem.in_response_segment {
+                    flags |= crate::cortex::FLAG_RESP;
+                }
+                c.step(st, prev, &feat, &logp, flags)
+            }
+            None => mem.predict(&probe_history),
+        };
+        let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
+
+        // Anti-loop penalty, relative to the scale of the potentials: half the gap between the
+        // best and the mean candidate, once per earlier time this byte followed the same
+        // 12-byte context.
+        let max_p = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
+        let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
+
+        let mut best_b = b' ';
+        let mut best_score = f32::NEG_INFINITY;
+        for (b, &base_p) in potentials.iter().enumerate() {
+            let cand = b as u8;
+            waves[b] = f32::NEG_INFINITY;
+            // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
+            if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+                continue;
+            }
+            let mut wave = base_p;
+            if cand != b' ' && cand != b'\n' {
+                let repeats = recent_dodecagrams
+                    .iter()
+                    .filter(|&&(past_bucket, past_b)| past_bucket == dodeca_bucket && past_b == cand)
+                    .count();
+                wave -= repeat_penalty * repeats as f32;
+            }
+            waves[b] = wave;
+            if wave > best_score {
+                best_score = wave;
+                best_b = cand;
+            }
+        }
+
+        let chosen = if temperature > 0.0 {
+            let z = splitmix64(splitmix64(stream_hash ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seed);
+            let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+            sample_from_waves(&waves, best_score, temperature, u)
+        } else {
+            best_b
+        };
+
+        if chosen == END_OF_SAMPLE && stop_at_end {
+            reason = StopReason::EndByte;
+            break;
+        }
+        mem.update_delimiter_depth(chosen);
+        mem.advance_generation_cursor(chosen);
+        out_bytes.push(chosen);
+        stream_hash = (stream_hash ^ chosen as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        recent_dodecagrams.push((dodeca_bucket, chosen));
+
+        if stop_at_end && ends_with_protocol_marker(&out_bytes) {
+            out_bytes.truncate(out_bytes.len() - 4);
+            reason = StopReason::Marker;
+            break;
+        }
+        probe_history.copy_within(1..HISTORY_LEN, 0);
+        probe_history[HISTORY_LEN - 1] = chosen;
+    }
+
+    mem.conv_history = snapshot.conv_history;
+    mem.brace_depth = snapshot.brace_depth;
+    mem.paren_depth = snapshot.paren_depth;
+    mem.bracket_depth = snapshot.bracket_depth;
+    (out_bytes, reason)
+}
+
+/// Potentials of every evaluation configuration before one held-out byte.
+struct EvalRecord {
+    pots: Vec<[f32; BYTE_VOCAB]>,
+    target: u8,
+    in_answer: bool,
+    hits: [bool; 8],
+}
+
+/// Configurations compared by `evaluar` on a brain with a cortex.
+const CORTEX_CONFIGS: [&str; 5] = ["córtex", "córtex sin 24-48B", "córtex: cabeza propia", "mezcla (solo tablas)", "mezcla sin 12-48B"];
+
+/// Ablation configurations: name and the components switched off (see `COMPONENT_NAMES`).
+const ABLATIONS: [(&str, &[usize]); 7] = [
     ("completo", &[]),
-    ("sin hdc", &[0]),
-    ("sin puente", &[8]),
-    ("sin 12-48B", &[5, 6, 7]),
-    ("sin pal2", &[11]),
-    ("sin palP", &[12]),
-    ("sin palabras", &[11, 12]),
-    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12]),
+    ("sin puente", &[7]),
+    ("sin 12-48B", &[4, 5, 6]),
+    ("sin pal2", &[10]),
+    ("sin palP", &[11]),
+    ("sin palabras", &[10, 11]),
+    ("solo 1-4B", &[3, 4, 5, 6, 7, 10, 11]),
 ];
 
 /// Bytes per dataset used to fit the softmax temperature.
@@ -1580,19 +1420,6 @@ fn push_window(window: &mut Vec<u8>, b: u8, len: usize) {
         window.remove(0);
     }
     window.push(b);
-}
-
-#[inline]
-fn printable(b: u8) -> char {
-    if (32..=126).contains(&b) {
-        b as char
-    } else if b == b'\n' {
-        '⏎'
-    } else if b == END_OF_SAMPLE {
-        '¶'
-    } else {
-        '·'
-    }
 }
 
 /// Renders bytes for the console: valid UTF-8 is kept, newlines and sample ends are made visible.

@@ -3,7 +3,7 @@ name = "project-logos"
 version = "0.1.0"
 edition = "2024"
 authors = ["Project-Logos Architecture"]
-description = "Non-LLM Chaotic Language Acquisition Core (HDC + 10-Chain Chaotic Swarm + Intrinsic Plasticity)"
+description = "Logos-Cortex: byte-level text prediction with sparse context tables and a recurrent GPU cortex (not an LLM)"
 
 [[bin]]
 name = "logos"
@@ -12,20 +12,17 @@ path = "src/main.rs"
 [dependencies]
 rayon = "1.10"
 crossbeam = "0.8"
-candle-core = "0.8"
 hf-hub = { version = "0.4", default-features = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
 ctrlc = "3"
 flate2 = "1"
-# GPU (feature `gpu`): kernels propios compilados con NVRTC al arrancar y cuBLAS para las GEMM.
+# GPU (feature `gpu`): Córtex Latente, kernels propios compilados con NVRTC y cuBLAS para las GEMM.
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "fallback-dynamic-loading"] }
 
 [features]
 default = []
-# candle 0.8 no compila con CUDA 13.2 (cudarc 0.13 solo acepta 11.4-12.8); se conserva por historia.
-cuda = ["candle-core/cuda"]
 gpu = ["dep:cudarc"]
 
 [profile.release]

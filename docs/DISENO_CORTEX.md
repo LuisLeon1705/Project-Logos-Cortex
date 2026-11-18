@@ -1,6 +1,6 @@
 # Diseño de Logos-Cortex
 
-Estado: **propuesta**. Todavía no hay kernels: este documento fija las dimensiones, la memoria y la velocidad esperada antes de escribirlos. Las cifras salen de `D = 512`, 512 flujos y ventanas de 64 pasos. Los MB son decimales (10⁶ bytes).
+Estado: **implementado y medido** (17 de noviembre de 2026). Las secciones 1–8 son el diseño previo a los kernels; la 9 tiene lo que se midió después. Las cifras salen de `D = 512`, 512 flujos y ventanas de 64 pasos. Los MB son decimales (10⁶ bytes).
 
 ## 1. Qué se queda, qué se va y qué se añade
 
@@ -177,3 +177,42 @@ Con GRU L = 3 en TF32, 235 MB serían ~16–24 min, frente a 33.8 de V6.
 5. Checkpoint `LOGOS_C1`: tablas, pesos del Córtex y estado de AdamW.
 6. Generación y `chat` con B = 1.
 7. Velocidad: CUDA Graphs, FP16 mixto, MinGRU como variante medida.
+
+## 9. Resultados
+
+### Implementación
+
+- `src/cortex.rs` (parámetros, inicialización, entradas, paso en CPU), `src/cortex_gpu.rs` + `src/cortex_kernels.cu` (forward, backward y AdamW en la GPU) y `src/cortex_train.rs` (bucle).
+- Como se pidió tras ver este diseño: cada ventana de 512 flujos × 64 pasos se entrena en **4 micro-lotes de 128 flujos**, con un paso de AdamW cada uno (8 192 posiciones por paso). Son 2 561 pasos en 20 MB. La VRAM de las activaciones baja a la cuarta parte: el proceso usa **~1 GB** en total.
+- El **vector de la pregunta** es la media de los estados de la **primera** capa sobre la pregunta, sumada a la entrada de la segunda capa en los pasos de la respuesta. Usar la última capa, como decía la sección 2, obligaría a calcular todas las capas paso a paso: así la GEMM de `W_x` de cada capa se sigue haciendo con las 64 posiciones a la vez.
+- **Abandono de tablas:** en el 15 % de los pasos, el Córtex ve las tablas de 24 y 48 B como no encontradas, con su distribución uniforme (`--abandono`). **Pérdida auxiliar** sobre `W_out h` opcional (`--aux`, 0 por defecto).
+- La mezcla lineal `confianza` sigue aprendiendo en la CPU durante el entrenamiento, así que el mismo cerebro trae su propia referencia de «solo tablas».
+- **Comprobado:** la pérdida de la GPU coincide con el paso en CPU (error relativo < 10⁻⁴). El gradiente de la GPU coincide con diferencias finitas centradas en 88 parámetros de todos los tensores, incluidos el camino de la pregunta y los reinicios de muestra; el peor caso está en el 32 % de la tolerancia (`cortex_gpu::tests::gradient_matches_finite_differences`).
+
+### Velocidad (RTX 3070, 512 flujos, TF32)
+
+- **~180 000 B/s** mientras entrena (estimado: 165 000–250 000). La GPU está ocupada el 92 % del tiempo y la CPU, solapada, el 28 %.
+- 20 MB tardan 2.6 min, contando ~45 s de guardar el cerebro de 8.6 GB.
+- La parte de solo tablas en la CPU, sin enjambre, va a ~650 000 B/s con 8 lectores: no limita.
+
+### Calidad a 20 MB (30 muestras reservadas por dataset; generación con 150 preguntas)
+
+| Modelo | BPB total | BPB respuestas | Cierre | Idioma | F1 |
+|---|---:|---:|---:|---:|---:|
+| V6 (HDC + enjambre), 8 lectores | 1.570 | 1.772 | 36–37 % | 80–81 % | 0.041–0.045 |
+| Solo tablas + `confianza` (línea base) | 1.577 | 1.818 | 36 % | 84 % | 0.054 |
+| **Córtex, semilla 1** | **1.338** | **1.549** | 73 % | 92 % | 0.092 |
+| **Córtex, semilla 2** | **1.342** | **1.561** | 98 % | 92 % | 0.056 |
+| (V6 a 235 MB, referencia) | 1.430 | 1.698 | 41 % | 84 % | 0.034 |
+
+- Sin el enjambre, el modelo de tablas ya no depende de la semilla: con la 1 y con la 2 da exactamente lo mismo. La semilla cambia los pesos iniciales del Córtex.
+- **El Córtex baja 0.24 BPB en total y 0.27 en respuestas**, y mejora en los 7 datasets. Por ejemplo, oasst1 pasa de 1.632 a 1.344, rust-explicado de 2.358 a 2.168 y TinyStories de 1.309 a 1.109. A 20 MB ya supera al V6 entrenado con 235 MB.
+- Termina sola casi siempre (73–98 % frente a 36 %) y en el idioma correcto (92 %). Entre semillas, el BPB varía ±0.004, pero la generación mucho más (cierre 73–98 %, F1 0.056–0.092).
+- Ablación dentro del mismo cerebro:
+  - quitarle las tablas de 24/48 B cuesta +0.02 BPB;
+  - su cabeza propia sola (`W_out h`, sin tablas) da 5.6 BPB. Sin pérdida auxiliar, el Córtex aprende a corregir a las tablas, no a sustituirlas.
+- **Ablación de las medidas contra copiar a las tablas** (20 MB, semilla 1):
+  - sin abandono de tablas: 1.337 / 1.554, cierre 95 %, idioma 100 %, F1 0.068. Neutro dentro del ruido, aunque quitar las tablas largas cuesta algo más (+0.025 frente a +0.019); se mantiene el 15 % por defecto, y conviene decidirlo a 235 MB, donde las tablas largas están llenas;
+  - con pérdida auxiliar 0.2: 1.354 / 1.601, cierre 88 %, F1 0.034. **Peor**; la cabeza propia sola mejora mucho (5.6 → 2.1 BPB), pero el modelo completo pierde. Queda en 0.
+- Las respuestas son frases bien formadas y terminan, pero todavía no responden a la pregunta: «¿Cuántos minutos hay en 24 horas?» → «El número de teléfono del cliente.».
+

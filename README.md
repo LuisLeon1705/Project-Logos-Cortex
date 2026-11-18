@@ -1,55 +1,42 @@
-# Project-Logos
+# Logos-Cortex
 
-Núcleo experimental en **Rust (edición 2024)** que aprende a leer y escribir texto **byte a byte**, sin Transformers. **No es un LLM:**
+Continuación de Project-Logos en **Rust (edición 2024)**: aprende a leer y escribir texto **byte a byte**, sin Transformers. **No es un LLM:**
 
-- **Sin atención $O(N^2)$** y sin llamadas a modelos externos.
-- **Sin tokenizadores pre-entrenados:** todo entra y sale como bytes crudos (`u8`).
-- **Sin backpropagation:** aprende por plasticidad local, guiada por tres fuerzas (fricción, curiosidad, sincronía).
-- **No-Drop Law:** ningún estado caótico descartado se borra; se integra en un campo inercial global ($D = 8192$).
+- **Sin atención $O(N^2)$** y sin llamadas a modelos externos. El Córtex es recurrente (GRU).
+- **Sin tokenizadores ni pesos pre-entrenados:** todo entra y sale como bytes crudos (`u8`) y se aprende desde cero.
 - **Sin respuestas escritas a mano:** toda salida se genera byte a byte desde lo aprendido.
+
+Dos partes que aprenden a la vez:
+
+1. **Tablas de contexto en la CPU** (8.2 GiB): qué byte sigue a los últimos 1, 2, 4, 7, 12, 24 y 48 bytes, a las dos palabras anteriores, a la palabra más rara de la pregunta y a cada palabra de la pregunta (puente). Aprenden por **conteo exacto**.
+2. **Córtex Latente en la GPU:** 3 capas GRU de 512 con conexiones residuales y LayerNorm (5.26 M parámetros). En cada paso lee el byte anterior y un resumen de lo que predicen las tablas, y combina su propia salida con las distribuciones de las tablas mediante compuertas aprendidas. Se entrena por **BPTT truncado** (64 pasos) con AdamW; es el único sitio del proyecto con retropropagación.
 
 ## Documentación
 
 | Documento | Contenido |
 | :--- | :--- |
-| [docs/COMANDOS.md](docs/COMANDOS.md) | **Todos los comandos y opciones**, recetas (entrenar, evaluar, comparar, archivo propio) y archivos que se crean. |
-| [docs/EXPLICACION.md](docs/EXPLICACION.md) | **Cómo funciona cada pieza:** protocolo, ciclo de espejo, enjambre, tablas dispersas, puente, mezcla, entrenamiento en paralelo, evaluación, resultados medidos. |
-| [docs/POTENCIAL.md](docs/POTENCIAL.md) | **Potencial, usos realistas y fallas esperadas**, con el porqué de cada una. |
+| [docs/DISENO_CORTEX.md](docs/DISENO_CORTEX.md) | **Diseño del Córtex**: dimensiones, memoria, velocidad estimada y medida, resultados. |
+| [docs/COMANDOS.md](docs/COMANDOS.md) | **Todos los comandos y opciones**, recetas y archivos que se crean. |
+| [docs/EXPLICACION.md](docs/EXPLICACION.md) | Cómo funcionan las tablas, el puente, la mezcla y la evaluación (escrito para V6: las partes del enjambre y del estado HDC ya no existen). |
+| [docs/POTENCIAL.md](docs/POTENCIAL.md) | Potencial y fallas esperadas (escrito para V6). |
 | [AGENTS.md](AGENTS.md) | Reglas del proyecto y contexto técnico para quien siga desarrollándolo. |
 
 ## Inicio rápido (Windows / PowerShell)
 
 ```powershell
-.\logos descargar                                                        # datasets (~2.4 GB, una vez)
-.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000   # ~2.5-3 h
-.\logos evaluar --semilla 1                                              # bits por byte en datos no vistos
-.\logos chat                                                             # conversar
+.\logos descargar                                     # datasets (~2.4 GB, una vez)
+.\entrenar_cortex_235mb.bat                           # Córtex en la GPU + tablas (NVIDIA)
+.\target-gpu\release\logos.exe evaluar --semilla 1    # bits por byte en datos no vistos
+.\target-gpu\release\logos.exe chat                   # conversar
 ```
 
-O, con doble clic, **`entrenar_235mb.bat`**: entrena los 235 MB desde cero (unas 2 h 20 min) y deja la evaluación en `checkpoints\evaluacion_235mb.txt`.
+Sin GPU: `.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000` entrena solo las tablas con la mezcla lineal (`entrenar_235mb.bat`). `logos.cmd` compila sin GPU; el Córtex necesita `cargo build --release --features gpu --target-dir target-gpu`. El chat y `evaluar` con Córtex corren en la CPU.
 
-`logos.cmd` compila en modo release la primera vez y después solo ejecuta. Ctrl+C guarda; al relanzar `entrenar` sin `--desde-cero`, continúa donde quedó.
+## Estado (noviembre de 2026)
 
-## Estado actual (noviembre de 2026)
-
-- **Formato `LOGOS_V6`:** tablas de contexto dispersas de 8.2 GiB con huella y admisión TinyLFU, puente exacto por palabra y mezcla aprendida según el orden y la confianza del contexto más largo encontrado.
-- **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB**, **1.568 con 20 MB** y **1.430–1.432 con 235 MB** (1.697 en las respuestas de chat), frente a 4.18 de deflate -9. Los 235 MB se entrenan en ~34 min con GPU (512 flujos) o ~1.5 h en la CPU, con la misma calidad.
-- **Modelo de palabras** (dos tablas de 1 GiB): casi no cambia el BPB, pero las respuestas comparten el doble de palabras con la respuesta real (F1 0.018 → 0.038 a 235 MB) y salen en el idioma correcto el 85 % de las veces (antes 73 %).
-- **Velocidad:** ~121 µs/byte con un lector; 25 000–35 000 B/s con 8 lectores. Usa ~9 GB de RAM al entrenar.
-
-## Datasets
-
-Se configuran en [`datasets.json`](datasets.json); para añadir uno basta con copiar un bloque.
-
-| Nombre | Repositorio (Hugging Face) | Grupo | Tamaño |
-| :--- | :--- | :--- | ---: |
-| `alpaca-es` | `bertin-project/alpaca-spanish` | chat | 27 MB |
-| `alpaca-gpt4-es` | `FreedomIntelligence/alpaca-gpt4-spanish` | chat | 52 MB |
-| `oasst1` | `h2oai/openassistant_oasst1` (inglés y otros) | chat | 92 MB |
-| `rust-explicado` | `Ak1104/Rust_Code_Explanation` | codigo | 0.1 MB |
-| `humaneval-rust` | `diversoailab/humaneval-rust` | codigo | 0.3 MB |
-| `tinystories-valid` | `roneneldan/TinyStories` (V2, validación) | cuentos | 23 MB |
-| `tinystories-train` | `roneneldan/TinyStories` (V2, entrenamiento) | cuentos | 2.2 GB |
+- **Formato `LOGOS_C1`:** tablas, léxico, mezcla lineal y, si lo hay, el bloque del Córtex (pesos y estado de AdamW). Los cerebros V6 no se cargan.
+- **Línea base, solo tablas + mezcla `confianza`** (20 MB, semilla 1): **1.577 / 1.818 BPB** (total / respuestas); generación voraz: cierre 36 %, idioma 84 %, F1 0.054. En V6, con el estado HDC y el enjambre: 1.570 / 1.772. Sin el enjambre la CPU es 6 veces más rápida (~250 000 B/s con 8 lectores).
+- **Córtex:** ver [docs/DISENO_CORTEX.md](docs/DISENO_CORTEX.md#9-resultados).
 
 ## Código
 
@@ -57,14 +44,16 @@ Se configuran en [`datasets.json`](datasets.json); para añadir uno basta con co
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | Comandos en español y tests. |
 | [`src/datasets.rs`](src/datasets.rs) | Registro, descarga con `hf-hub`, lectura en streaming, deduplicación y protocolo de bytes. |
-| [`src/trainer.rs`](src/trainer.rs) | Ciclo de espejo, entrenamiento (secuencial y en paralelo), evaluación y generación. |
-| [`src/hdc_memory.rs`](src/hdc_memory.rs) | Memoria hiperdimensional, nodos conceptuales, puente, mezcla aprendida y checkpoint. |
+| [`src/memory.rs`](src/memory.rs) | Tablas, léxico, puente, estado del flujo, mezcla lineal y checkpoint. |
 | [`src/context_tables.rs`](src/context_tables.rs) | Tablas de contexto densas y dispersas, admisión TinyLFU y listas de cambios. |
-| [`src/chaos_engine.rs`](src/chaos_engine.rs) | Las 10 cadenas caóticas y su colapso. |
+| [`src/trainer.rs`](src/trainer.rs) | Entrenamiento de las tablas (secuencial y en paralelo), evaluación y generación. |
+| [`src/cortex.rs`](src/cortex.rs) | Parámetros del Córtex, inicialización determinista, entradas desde las tablas y paso en CPU. |
+| [`src/cortex_gpu.rs`](src/cortex_gpu.rs), [`src/cortex_kernels.cu`](src/cortex_kernels.cu) | Forward, backward y AdamW en la GPU (cuBLAS + kernels NVRTC). |
+| [`src/cortex_train.rs`](src/cortex_train.rs) | Bucle de entrenamiento: ventanas en la CPU solapadas con la GPU. |
 
 ## Requisitos
 
 - Rust ≥ 1.85 (edición 2024).
-- **~9 GB de RAM** para entrenar o conversar (las tablas ocupan 8.2 GiB).
+- **~10 GB de RAM** para entrenar o conversar (las tablas ocupan 8.2 GiB).
 - Disco: ~2.4 GB para los datasets, más **~18 GB** para el cerebro (8.7 GB, más otro tanto temporal al guardar).
-- **GPU opcional (NVIDIA con CUDA 12–13):** `entrenar_235mb_gpu.bat`, o `cargo build --release --features gpu` y `logos entrenar --gpu`. Entrena con 512 flujos sincronizados a ~123 000 B/s (3 veces la CPU) y genera mejor: a 20 MB, 50–56 % de respuestas que terminan solas frente a 36 %. El chat y `evaluar` siguen en la CPU.
+- **Córtex:** GPU NVIDIA con CUDA 12–13 (probado en una RTX 3070 de 8 GB; usa ~1 GB de VRAM).

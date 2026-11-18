@@ -1,5 +1,7 @@
 # Potencial, usos y fallas esperadas
 
+> **Logos-Cortex:** este documento se escribió para Project-Logos V6. Las tablas, el puente, el modelo de palabras, la mezcla y la evaluación siguen igual; el enjambre caótico, el estado HDC de 8192 dimensiones, los nodos conceptuales, las fuerzas vitales y la GPU densa ya no existen. Los sustituye el Córtex Latente: ver [DISENO_CORTEX.md](DISENO_CORTEX.md).
+
 Una valoración honesta de qué puede llegar a ser Project-Logos, para qué sirve hoy y qué va a fallar, con el porqué de cada cosa.
 
 ---

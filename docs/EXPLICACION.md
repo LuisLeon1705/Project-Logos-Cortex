@@ -1,5 +1,7 @@
 # Cómo funciona Project-Logos
 
+> **Logos-Cortex:** este documento se escribió para Project-Logos V6. Las tablas, el puente, el modelo de palabras, la mezcla y la evaluación siguen igual; el enjambre caótico, el estado HDC de 8192 dimensiones, los nodos conceptuales, las fuerzas vitales y la GPU densa ya no existen. Los sustituye el Córtex Latente: ver [DISENO_CORTEX.md](DISENO_CORTEX.md).
+
 Este documento explica cada pieza del sistema, por qué está así y qué se midió. Las cifras son de `logos evaluar --semilla 1 --muestras 30` salvo que se diga otra cosa.
 
 ---

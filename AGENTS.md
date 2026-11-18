@@ -2,7 +2,12 @@
 
 **Logos-Cortex** es la continuación de Project-Logos. Parte del `main` de Project-Logos del 17 de noviembre de 2026 (cerebro V6: 235 MB, 1.430 / 1.698 BPB) y cambia la parte densa: el enjambre caótico, el estado HDC de 8192 dimensiones y los 64 nodos hebbianos se sustituyen por un **Córtex Latente** recurrente entrenado por gradiente en la GPU. Las tablas de contexto dispersas (8.2 GiB) se quedan en la CPU y siguen aprendiendo por conteo exacto.
 
-El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada, está en [`docs/DISENO_CORTEX.md`](docs/DISENO_CORTEX.md). **Estado:** el código de `src/` sigue siendo V6. El Córtex aún no está implementado; las secciones 2 a 6 describen la base heredada de V6.
+El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada y medida, está en [`docs/DISENO_CORTEX.md`](docs/DISENO_CORTEX.md). **Estado (17 de noviembre de 2026):**
+- **Poda:** se quitaron el enjambre (`chaos_engine.rs`), el estado HDC, los nodos y la GPU densa de V6 (`gpu.rs`, `hybrid.rs`). `hdc_memory.rs` pasó a ser `src/memory.rs`: tablas, léxico, puente, estado del flujo, mezcla lineal y checkpoint `LOGOS_C1`.
+- **El Córtex está implementado:** `src/cortex.rs`, `src/cortex_gpu.rs`, `src/cortex_kernels.cu` y `src/cortex_train.rs`; se entrena con `logos entrenar --cortex`, binario con la feature `gpu`.
+- **Resultados a 20 MB:** solo tablas, 1.577 / 1.818 BPB; Córtex, **1.338–1.342 / 1.549–1.561**. Cierre 73–98 % (antes 36 %), idioma 92 % (antes 84 %), F1 0.056–0.092 (antes 0.054). ~180 000 B/s.
+- **Medidas contra copiar a las tablas:** el abandono de las tablas de 24/48 B (15 %, por defecto) es neutro a 20 MB. La pérdida auxiliar sobre la cabeza propia empeora (0.2: 1.354 / 1.601), así que queda en 0.
+- Las secciones 2 a 6 describen la base heredada de V6; las tablas, el léxico y el puente siguen igual.
 
 ---
 
@@ -25,9 +30,14 @@ El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada
 6. **Medir antes de conservar:**
    - Todo cambio se mide con `logos evaluar` (BPB total y en respuestas, ablación y generación) frente a la referencia, y solo se conserva si mejora. Referencias V6: 20 MB con 512 flujos 1.569 / 1.772; 235 MB 1.430 / 1.698 (cierre 41 %, idioma 84 %, F1 0.034). La generación se compara con al menos dos semillas (ruido: cierre ±4 puntos, F1 ±0.005, BPB ±0.002).
 
-**Reglas de V6 retiradas con sus módulos:** la *No-Drop Law* (absorción de estados descartados en `global_inertial_field`), el motor de 10 cadenas caóticas y las tres fuerzas de Dinámica Vital (fricción, curiosidad, sincronización). Dejan de aplicar cuando el Córtex sustituya a `ChaosEngine` y al estado HDC. Mientras ese código siga en `src/`, se mantiene tal cual para que la base V6 siga siendo medible.
+**Reglas de V6 retiradas con sus módulos (ya borrados):**
+- la *No-Drop Law* (absorción de estados descartados en `global_inertial_field`);
+- el motor de 10 cadenas caóticas;
+- las tres fuerzas de Dinámica Vital (fricción, curiosidad, sincronización).
 
-## 2. Mapa de la Memoria V6 (`src/hdc_memory.rs`; las tablas, el léxico y el puente se conservan en Logos-Cortex)
+Las tablas aprenden ahora con incremento constante (`TABLE_AMOUNT` = 1), sin la ganancia vital ni la penalización por fricción. Medido a 20 MB: +0.007 BPB en total y +0.046 en respuestas frente a V6. La generación no empeora (cierre 36 %, idioma 84 %, F1 0.054) y la CPU es 6 veces más rápida.
+
+## 2. Mapa de la Memoria (heredado de V6; hoy `src/memory.rs`, salvo el estado HDC, los nodos y la proyección, que ya no existen)
 
 El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~8.7 GB; los V2–V5 se rechazan) guarda:
 

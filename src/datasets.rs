@@ -2,14 +2,14 @@
 //! Registro de datasets (`datasets.json`), descarga desde Hugging Face Hub (`hf-hub`) y lectura
 //! de muestras de entrenamiento en streaming, sin cargar archivos grandes enteros en memoria.
 //!
-//! Cada muestra se convierte al protocolo de bytes que entiende [`crate::hdc_memory`]:
+//! Cada muestra se convierte al protocolo de bytes que entiende [`crate::memory`]:
 //! - Conversación: `P: <pregunta> R: <respuesta>` + [`END_OF_SAMPLE`].
 //! - Texto plano (cuentos, código suelto): `<texto>` + [`END_OF_SAMPLE`].
 //!
 //! Una de cada [`HOLDOUT_EVERY`] muestras de cada dataset se reserva para `logos evaluar`
 //! y nunca se usa para entrenar.
 
-use crate::hdc_memory::END_OF_SAMPLE;
+use crate::memory::END_OF_SAMPLE;
 use anyhow::{Context, Result, bail};
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Cache, Repo, RepoType};

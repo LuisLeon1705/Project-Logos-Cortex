@@ -1,0 +1,354 @@
+//! Training loop of Logos-Cortex (feature `gpu`).
+//!
+//! - CPU: `streams` readers, each with its own stream state over the shared context tables.
+//!   For every window of `window` steps they compute, before each byte, the table features
+//!   and distributions (the cortex's inputs), let the linear mixer learn (tables-only
+//!   reference kept in the same brain), read the byte and add it to the table counts (logged;
+//!   the logs are applied after the window).
+//! - GPU: the window is trained in micro-batches of `micro` streams (forward, loss, backward,
+//!   clipping, one AdamW step each), while the CPU already prepares the next window.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use anyhow::Result;
+use rayon::prelude::*;
+
+use crate::context_tables::{ContextTables, TableLog};
+use crate::cortex::{self, Cortex, Dims, FLAG_VALID, K_TABLES};
+use crate::cortex_gpu::{Batch, GpuCortex, Hyper};
+use crate::memory::{BYTE_VOCAB, Memory};
+use crate::trainer::{LogosTrainer, MixCursor, TrainLimits, WeightedSource, next_mixed_sample};
+
+/// Options of `logos entrenar --cortex`.
+#[derive(Clone, Copy, Debug)]
+pub struct CortexOptions {
+    pub streams: usize,
+    pub micro: usize,
+    pub window: usize,
+    pub hyper: Hyper,
+    /// Probability of hiding the 24 and 48-byte contexts from the cortex at a step.
+    pub table_dropout: f32,
+    /// Linear warm-up of the learning rate, in optimizer steps.
+    pub warmup: u64,
+    pub seed: u64,
+    pub tf32: bool,
+}
+
+impl Default for CortexOptions {
+    fn default() -> Self {
+        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true }
+    }
+}
+
+/// Inputs of one window for all streams, laid out micro-batch by micro-batch and time-major
+/// inside each one (`row = mb * (micro * window) + t * micro + j`).
+struct HostWindow {
+    in_byte: Vec<i32>,
+    target: Vec<i32>,
+    flags: Vec<i32>,
+    feat: Vec<f32>,
+    logp: Vec<f32>,
+    bytes: u64,
+}
+
+impl HostWindow {
+    fn new(rows: usize, f: usize) -> Self {
+        Self {
+            in_byte: vec![0; rows],
+            target: vec![0; rows],
+            flags: vec![0; rows],
+            feat: vec![0.0; rows * f],
+            logp: vec![0.0; rows * K_TABLES * BYTE_VOCAB],
+            bytes: 0,
+        }
+    }
+}
+
+/// Raw pointer that rayon tasks may share: every stream writes only its own rows.
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+/// Reads `window` bytes of every stream into `w` (see the module docs).
+fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, step0: u64) {
+    let (micro, window, f) = (opts.micro, opts.window, dims.f);
+    let kv = K_TABLES * BYTE_VOCAB;
+    let ptrs = (SyncPtr(w.in_byte.as_mut_ptr()), SyncPtr(w.target.as_mut_ptr()), SyncPtr(w.flags.as_mut_ptr()), SyncPtr(w.feat.as_mut_ptr()), SyncPtr(w.logp.as_mut_ptr()));
+    let total: u64 = readers
+        .par_iter_mut()
+        .zip(carry.par_iter())
+        .enumerate()
+        .map(|(s, (mem, bytes))| {
+            let p = ptrs;
+            let (mb, j) = (s / micro, s % micro);
+            let mut n = 0u64;
+            for t in 0..window {
+                let r = mb * micro * window + t * micro + j;
+                // SAFETY: row `r` belongs to stream `s` only.
+                let (inb, tgt, fl, feat, logp) = unsafe {
+                    (
+                        &mut *p.0.0.add(r),
+                        &mut *p.1.0.add(r),
+                        &mut *p.2.0.add(r),
+                        std::slice::from_raw_parts_mut(p.3.0.add(r * f), f),
+                        std::slice::from_raw_parts_mut(p.4.0.add(r * kv), kv),
+                    )
+                };
+                let Some(&byte) = bytes.get(t) else {
+                    *fl = 0;
+                    *inb = 0;
+                    *tgt = 0;
+                    continue;
+                };
+                let pre_history = mem.history;
+                let mut scores = mem.component_scores(&mem.history);
+                let pots = Memory::mix_components(&scores, &mem.active_mix(&scores));
+                mem.update_mixer(&scores, &pots, byte);
+                if opts.table_dropout > 0.0 && cortex::coin(opts.seed, s as u64, step0 + t as u64, opts.table_dropout) {
+                    cortex::drop_long_contexts(&mut scores, mem.in_response_segment);
+                }
+                let (prev, flags) = cortex::step_inputs(&scores, mem, feat, logp);
+                *inb = prev as i32;
+                *tgt = byte as i32;
+                *fl = flags;
+                mem.read_byte(byte);
+                mem.apply_table_plasticity(&pre_history, byte);
+                n += 1;
+            }
+            n
+        })
+        .sum();
+    w.bytes = total;
+}
+
+/// Applies the table logs of every reader and merges the rest of what they learned.
+fn merge(base: &mut Memory, readers: &mut [Memory], placeholder: &Arc<ContextTables>, round_bytes: u64) {
+    let mut logs: Vec<TableLog> = Vec::with_capacity(readers.len());
+    for r in readers.iter_mut() {
+        logs.push(r.table_log.take().unwrap_or_default());
+        r.tables = Arc::clone(placeholder);
+    }
+    {
+        let refs: Vec<&TableLog> = logs.iter().collect();
+        Arc::get_mut(&mut base.tables).expect("las tablas siguen compartidas al fusionar").apply_logs(&refs);
+    }
+    {
+        let refs: Vec<&Memory> = readers.iter().collect();
+        base.merge_stream_learning(&refs, round_bytes);
+    }
+    let mut touched: Vec<u32> = readers.iter().flat_map(|r| r.word_df_log.as_deref().unwrap_or(&[]).iter().copied()).collect();
+    touched.sort_unstable();
+    touched.dedup();
+    let b = &*base;
+    readers.par_iter_mut().zip(logs.into_par_iter()).for_each(|(r, mut log)| {
+        log.clear();
+        r.table_log = Some(log);
+        r.tables = Arc::clone(&b.tables);
+        r.copy_stream_learning_from(b, &touched);
+    });
+}
+
+impl LogosTrainer {
+    /// Trains the cortex (GPU) and the tables (CPU) on the dataset mix until a limit or Ctrl+C.
+    pub fn train_cortex(&mut self, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, opts: CortexOptions) -> Result<()> {
+        anyhow::ensure!(opts.streams % opts.micro == 0, "--flujos debe ser múltiplo de --micro");
+        self.memory.learning_enabled = true;
+        let cortex = self.cortex.take().unwrap_or_else(|| Cortex::new(Dims::DEFAULT, opts.seed));
+        let dims = cortex.dims();
+        let mut gpu = GpuCortex::new(&cortex, opts.streams, opts.micro, opts.window, opts.hyper, opts.tf32)?;
+        self.cortex = Some(cortex);
+        let rows = opts.streams * opts.window;
+        let n_mb = opts.streams / opts.micro;
+        let mb_rows = opts.micro * opts.window;
+        let mut readers: Vec<Memory> = (0..opts.streams)
+            .map(|_| {
+                let mut m = self.memory.clone();
+                m.table_log = Some(TableLog::default());
+                m.word_df_log = Some(Vec::new());
+                m
+            })
+            .collect();
+        let placeholder = Arc::new(ContextTables::new(1 << 16));
+        let mut carry: Vec<Vec<u8>> = vec![Vec::new(); opts.streams];
+        let mut cur = HostWindow::new(rows, dims.f);
+        let mut next = HostWindow::new(rows, dims.f);
+
+        println!("==========================================================================================");
+        println!(
+            "  LOGOS-CORTEX :: ENTRENAMIENTO DEL CÓRTEX ({} capas GRU x {} | {} flujos x {} pasos | micro-lotes de {} | {})",
+            dims.l, dims.d, opts.streams, opts.window, opts.micro, if opts.tf32 { "TF32" } else { "FP32" }
+        );
+        println!(
+            "  {} parámetros | lr {} | aux {} | abandono de tablas 24/48 B {:.0} % | Ctrl+C guarda y sale",
+            self.cortex.as_ref().map_or(0, |c| c.layout.total),
+            opts.hyper.lr,
+            opts.hyper.aux_weight,
+            100.0 * opts.table_dropout
+        );
+        println!("==========================================================================================");
+
+        let start = Instant::now();
+        let mut last_save = Instant::now();
+        let mut session_bytes: u64 = 0;
+        let mut handed_out: u64 = 0;
+        let mut next_telemetry = self.config.telemetry_interval as u64;
+        let mut cursor = MixCursor::new(sources);
+        let (mut t_gpu, mut t_cpu, mut t_merge) = (0.0f64, 0.0f64, 0.0f64);
+        let mut window_idx: u64 = 0;
+        let mut data_left = true;
+
+        // Hands every stream enough bytes for the next window.
+        let mut refill = |carry: &mut Vec<Vec<u8>>, sources: &mut [WeightedSource], handed_out: &mut u64, elapsed: std::time::Duration| -> Result<bool> {
+            let mut any = false;
+            for c in carry.iter_mut() {
+                while c.len() < opts.window {
+                    if limits.max_bytes.is_some_and(|m| *handed_out >= m) {
+                        break;
+                    }
+                    let progress = limits.progress(*handed_out, elapsed);
+                    let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else { break };
+                    *handed_out += sample.len() as u64;
+                    c.extend_from_slice(sample.as_bytes());
+                }
+                any |= !c.is_empty();
+            }
+            Ok(any)
+        };
+
+        // First window.
+        data_left &= refill(&mut carry, sources, &mut handed_out, start.elapsed())?;
+        let t0 = Instant::now();
+        produce(&mut readers, &carry, &mut cur, &opts, dims, 0);
+        for c in carry.iter_mut() {
+            let k = opts.window.min(c.len());
+            c.drain(..k);
+        }
+        merge(&mut self.memory, &mut readers, &placeholder, cur.bytes);
+        t_cpu += t0.elapsed().as_secs_f64();
+
+        loop {
+            if cur.bytes == 0 {
+                println!("\n[Datos] No quedan bytes (límite de la sesión o max_vueltas).");
+                break;
+            }
+            let stopping = stop.load(Ordering::Relaxed) || limits.max_duration.is_some_and(|d| start.elapsed() >= d);
+            // Next window's bytes (sequential: the dataset cursor is shared).
+            let produce_next = !stopping && data_left;
+            if produce_next {
+                data_left &= refill(&mut carry, sources, &mut handed_out, start.elapsed())?;
+            }
+            let progress = limits.progress(session_bytes, start.elapsed());
+            let base_lr = opts.hyper.lr;
+            let decay = if limits.max_bytes.is_some() || limits.max_duration.is_some() { 0.1 + 0.9 * (1.0 - progress as f32) } else { 1.0 };
+
+            // GPU on `cur` while the CPU prepares `next`.
+            let step0 = (window_idx + 1) * opts.window as u64;
+            let (gpu_res, cpu_secs) = std::thread::scope(|scope| {
+                let producer = if produce_next {
+                    let readers = &mut readers;
+                    let carry = &carry;
+                    let next = &mut next;
+                    Some(scope.spawn(move || {
+                        let t = Instant::now();
+                        produce(readers, carry, next, &opts, dims, step0);
+                        t.elapsed().as_secs_f64()
+                    }))
+                } else {
+                    None
+                };
+                let tg = Instant::now();
+                let mut res: Result<()> = Ok(());
+                for mb in 0..n_mb {
+                    let r = mb * mb_rows..(mb + 1) * mb_rows;
+                    let batch = Batch {
+                        in_byte: &cur.in_byte[r.clone()],
+                        target: &cur.target[r.clone()],
+                        flags: &cur.flags[r.clone()],
+                        feat: &cur.feat[r.start * dims.f..r.end * dims.f],
+                        logp: &cur.logp[r.start * K_TABLES * BYTE_VOCAB..r.end * K_TABLES * BYTE_VOCAB],
+                    };
+                    if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
+                        continue;
+                    }
+                    let warm = ((gpu.step_count + 1) as f32 / opts.warmup.max(1) as f32).min(1.0);
+                    res = gpu.forward_backward(mb, &batch).and_then(|_| gpu.optimizer_step(base_lr * warm * decay));
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                if res.is_ok() {
+                    res = gpu.synchronize();
+                }
+                let g = tg.elapsed().as_secs_f64();
+                let c = producer.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0);
+                (res.map(|_| g), c)
+            });
+            t_gpu += gpu_res?;
+            t_cpu += cpu_secs;
+            session_bytes += cur.bytes;
+            window_idx += 1;
+
+            if produce_next {
+                for c in carry.iter_mut() {
+                    let k = opts.window.min(c.len());
+                    c.drain(..k);
+                }
+                let tm = Instant::now();
+                merge(&mut self.memory, &mut readers, &placeholder, next.bytes);
+                t_merge += tm.elapsed().as_secs_f64();
+                std::mem::swap(&mut cur, &mut next);
+            } else {
+                cur.bytes = 0;
+            }
+
+            if session_bytes >= next_telemetry {
+                next_telemetry = session_bytes + self.config.telemetry_interval as u64;
+                let st = gpu.take_stats()?;
+                let el = start.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "\n[{:>10} bytes | {:>6.0} B/s | GPU {:.0}% CPU {:.0}% fusión {:.0}%] BPB córtex (entrenando): {:.3} | cabeza propia: {:.3} | acierto {:.1}% | paso {}",
+                    session_bytes,
+                    session_bytes as f64 / el,
+                    100.0 * t_gpu / el,
+                    100.0 * t_cpu / el,
+                    100.0 * t_merge / el,
+                    st.bpb,
+                    st.aux_bpb,
+                    100.0 * st.accuracy,
+                    gpu.step_count
+                );
+            }
+            if last_save.elapsed() >= self.config.checkpoint_every {
+                self.memory.adopt_stream_state(&readers[0]);
+                gpu.download(self.cortex.as_mut().expect("córtex"))?;
+                self.save_all(sources, session_bytes, start.elapsed())?;
+                last_save = Instant::now();
+            }
+            if stopping {
+                println!("\n[Fin] Deteniendo y guardando...");
+                break;
+            }
+        }
+
+        self.memory.adopt_stream_state(&readers[0]);
+        gpu.download(self.cortex.as_mut().expect("córtex"))?;
+        self.save_all(sources, session_bytes, start.elapsed())?;
+        let el = start.elapsed().as_secs_f64().max(1e-6);
+        println!("==========================================================================================");
+        println!(
+            "  Sesión terminada: {} bytes en {:.1} min ({:.0} B/s; GPU {:.0}%, CPU {:.0}% solapada, fusión {:.0}%) | {} pasos de AdamW",
+            session_bytes,
+            el / 60.0,
+            session_bytes as f64 / el,
+            100.0 * t_gpu / el,
+            100.0 * t_cpu / el,
+            100.0 * t_merge / el,
+            gpu.step_count
+        );
+        println!("==========================================================================================");
+        Ok(())
+    }
+}
