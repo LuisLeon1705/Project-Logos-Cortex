@@ -310,3 +310,22 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
 - En las dos semillas mejora el principio de la respuesta (−0.07 a −0.09) y el total no empeora (−0.002 y −0.015), así que **es el valor por defecto desde ahora** (`--peso-pregunta 0.25`). El cerebro de 140 MB se entrenó antes, con peso 1.
 - **Conclusión de los tres puntos:** ni más capas para `q`, ni más gradiente hacia la pregunta, ni reponderar la pérdida aumentan cuánto depende la respuesta de su pregunta (+0.14–0.17 BPB en todos los casos). La pregunta llega sobre todo por las tablas de palabras. Que el Córtex aprenda a sacar de ella el contenido de la respuesta parece pedir más datos de conversación (hoy 89 MB) o más capacidad, no otro camino para la información.
 
+### Guía por contraste al decodificar (cerebro de 140 MB, sin reentrenar)
+
+`logos diagnosticar`, sección 4. Dos estados avanzan con los mismos bytes: uno leyó `P: <pregunta> R: ` y el otro `P:  R: ` (sin pregunta: sin puente ni palP, con `q` vacío). En cada paso, voraz sobre `(1+α)·logits(con) − α·logits(sin)`, con la penalización antibucle de siempre. En la variante «palabra» la guía solo actúa al empezar cada palabra.
+
+| Decodificación | Cierre | Bytes | Idioma | F1 |
+|---|---:|---:|---:|---:|
+| normal (α = 0) | 97 % | 169 | 92 % | 0.051 |
+| α = 0.5 | 82 % | 175 | 83 % | 0.062 |
+| α = 1 | 97 % | 127 | 94 % | **0.077** |
+| α = 2 | 86 % | 127 | 83 % | 0.061 |
+| α = 4 | 73 % | 154 | 48 % | 0.010 |
+| α = 1, al empezar palabra | 98 % | 122 | 99 % | 0.061 |
+| α = 2, al empezar palabra | 89 % | 147 | 97 % | 0.061 |
+| α = 4, al empezar palabra | 87 % | 163 | 87 % | 0.059 |
+
+- La guía pega las respuestas al tema. Ante una pregunta de Rust, α = 1 escribe código (`let y = loop { x += x; if x > 10; }`), donde la normal escribe prosa sobre canicas. Ante el resumen de un artículo sobre internet, α = 2 «palabra» escribe «El internet ha revolucionado la forma en que interactuamos con la tecnología…».
+- En todos los bytes, α ≥ 1 rompe palabras («artirón», «redució»): dentro de una palabra lo que cuenta es la ortografía, y la guía la deforma. Solo al empezar palabra, las palabras salen enteras (idioma 97–99 %), pero el F1 sube menos (0.051 → 0.061).
+- **Conclusión:** la información de la pregunta está en el modelo y la guía la saca a la superficie, pero no alcanza para responder bien: el F1 sigue en 0.06–0.08. Es una mejora de decodificación modesta, no un arreglo.
+

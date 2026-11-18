@@ -1534,7 +1534,7 @@ const GEN_EVAL_FACTORS: [f32; 2] = [0.0, 0.5];
 
 /// True when `out` ends with a protocol marker that starts another turn: ` R: ` or ` P: `
 /// (also after a newline).
-fn ends_with_protocol_marker(out: &[u8]) -> bool {
+pub(crate) fn ends_with_protocol_marker(out: &[u8]) -> bool {
     let n = out.len();
     n >= 4
         && (out[n - 3..] == *b"R: " || out[n - 3..] == *b"P: ")

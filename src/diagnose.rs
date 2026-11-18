@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use crate::cortex::{Cortex, CortexState, K_TABLES, TABLE_NAMES};
 use crate::datasets::is_holdout;
-use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, Memory};
-use crate::trainer::{EndRule, GenAcc, LogosTrainer, StopReason, WeightedSource, generate_answer_rule, nll_at, read_input_into};
+use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, HISTORY_LEN, Memory};
+use crate::trainer::{EndRule, GenAcc, LogosTrainer, StopReason, WeightedSource, ends_with_protocol_marker, generate_answer_rule, nll_at, read_input_into};
 
 /// Answer stretches (bytes since ` R: `).
 const BUCKETS: [(usize, usize); 4] = [(0, 16), (16, 64), (64, 128), (128, usize::MAX)];
@@ -357,6 +357,143 @@ impl LogosTrainer {
             "  Sin regla, {} de {} respuestas que terminan con el byte de fin lo eligen con p(fin) < 0.5.",
             low_stops, stops
         );
+
+        // 4. Contrastive guidance on the question.
+        println!("\n  4. GUÍA POR CONTRASTE: (1+α)·logits(con la pregunta) − α·logits(sin pregunta), voraz, 400 bytes");
+        println!("  («palabra» = la guía solo al empezar cada palabra; dentro de la palabra, el modelo sin guía)");
+        println!(
+            "  {:<12} {:>6} {:>8} {:>7} {:>7} {:>7}",
+            "α", "cierre", "bytes", "idioma", "F1", "repet."
+        );
+        let mut examples: Vec<String> = Vec::new();
+        let variants: [(f32, bool); 8] = [(0.0, false), (0.5, false), (1.0, false), (2.0, false), (4.0, false), (1.0, true), (2.0, true), (4.0, true)];
+        for &(alpha, word_start) in &variants {
+            let outs: Vec<(Vec<u8>, StopReason)> = qa
+                .par_iter()
+                .map(|(_, q, _)| {
+                    let mut mc = self.memory.clone();
+                    let mut sc = CortexState::new(cx.dims());
+                    read_input_into(&mut mc, Some((&cx, &mut sc)), &format!("P: {} R: ", q));
+                    let mut mu = self.memory.clone();
+                    let mut su = CortexState::new(cx.dims());
+                    read_input_into(&mut mu, Some((&cx, &mut su)), "P:  R: ");
+                    generate_guided(&cx, &mut mc, &mut sc, &mut mu, &mut su, alpha, word_start, 400)
+                })
+                .collect();
+            let mut acc = GenAcc::default();
+            for (k, ((ds, q, a), (bytes, reason))) in qa.iter().zip(outs.iter()).enumerate() {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                acc.add(&text, a, *reason);
+                // Three fixed questions from different datasets, for every α.
+                if k % (n / 3).max(1) == 0 && k / (n / 3).max(1) < 3 {
+                    let short: String = text.trim().chars().take(140).collect();
+                    let qs: String = q.chars().take(60).collect();
+                    let tag = if word_start { format!("α={} palabra", alpha) } else { format!("α={}", alpha) };
+                    examples.push(format!("  [{}] {} | {}\n      → {}", tag, ds, qs, short.replace('\n', " ")));
+                }
+            }
+            println!(
+                "  {:<12} {:>5.0}% {:>8.0} {:>6.0}% {:>7.3} {:>6.1}%",
+                if word_start { format!("{} palabra", alpha) } else { alpha.to_string() },
+                100.0 * (acc.end_byte + acc.marker) as f64 / acc.n.max(1) as f64,
+                acc.len_sum as f64 / acc.n.max(1) as f64,
+                100.0 * acc.lang_ok as f64 / acc.lang_n.max(1) as f64,
+                acc.f1_sum / acc.n.max(1) as f64,
+                100.0 * acc.rep_sum / acc.n.max(1) as f64
+            );
+        }
+        examples.sort_by_key(|e| e.split('|').nth(1).map(|x| x.to_string()));
+        println!("\n  Ejemplos:");
+        for e in &examples {
+            println!("{}", e);
+        }
         Ok(())
     }
+}
+
+/// Potentials of the cortex for the next byte after `history` (generation step; `mem` has the
+/// conversation state, `st` the cortex state).
+fn cortex_potentials(cx: &Cortex, mem: &Memory, st: &mut CortexState, history: &[u8; HISTORY_LEN], feat: &mut [f32], logp: &mut [f32]) -> [f32; BYTE_VOCAB] {
+    let scores = mem.component_scores(history);
+    crate::cortex::table_features(&scores, mem, feat);
+    crate::cortex::table_logp(&scores, logp);
+    let prev = history[HISTORY_LEN - 1];
+    let mut flags = crate::cortex::FLAG_VALID;
+    if prev == END_OF_SAMPLE {
+        flags |= crate::cortex::FLAG_RESET;
+    }
+    if mem.in_prompt_segment {
+        flags |= crate::cortex::FLAG_PROMPT;
+    }
+    if mem.in_response_segment {
+        flags |= crate::cortex::FLAG_RESP;
+    }
+    cx.step(st, prev, feat, logp, flags)
+}
+
+/// Greedy generation guided by contrast with the question: each byte maximizes
+/// `(1 + alpha) * logits(with the question) - alpha * logits(without it)` (minus the same
+/// anti-loop penalty as normal generation). Both states read every chosen byte.
+fn generate_guided(
+    cx: &Cortex,
+    mc: &mut Memory,
+    sc: &mut CortexState,
+    mu: &mut Memory,
+    su: &mut CortexState,
+    alpha: f32,
+    word_start: bool,
+    max_len: usize,
+) -> (Vec<u8>, StopReason) {
+    let dims = cx.dims();
+    let mut feat = vec![0.0f32; dims.f];
+    let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
+    let (mut hc, mut hu) = (mc.history, mu.history);
+    let mut out: Vec<u8> = Vec::with_capacity(max_len);
+    let mut recent: Vec<(usize, u8)> = Vec::new();
+    for _ in 0..max_len {
+        let lc = cortex_potentials(cx, mc, sc, &hc, &mut feat, &mut logp);
+        let lu = if alpha != 0.0 { cortex_potentials(cx, mu, su, &hu, &mut feat, &mut logp) } else { [0.0f32; BYTE_VOCAB] };
+        let prev = hc[HISTORY_LEN - 1];
+        let at_word_start = !(prev.is_ascii_alphanumeric() || prev >= 0x80);
+        let a = if word_start && !at_word_start { 0.0 } else { alpha };
+        let mut pot = [0.0f32; BYTE_VOCAB];
+        for b in 0..BYTE_VOCAB {
+            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+        }
+        let bucket = crate::context_tables::context_key(&hc, 0x0C00_0000_0000_000C) as usize;
+        let max_p = pot.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        let mean_p = pot.iter().sum::<f32>() / BYTE_VOCAB as f32;
+        let penalty = 0.5 * (max_p - mean_p).max(1e-3);
+        let mut best = (b' ', f32::NEG_INFINITY);
+        for (b, &p) in pot.iter().enumerate() {
+            let c = b as u8;
+            if c < 0x20 && c != b'\n' && c != END_OF_SAMPLE {
+                continue;
+            }
+            let mut w = p;
+            if c != b' ' && c != b'\n' {
+                w -= penalty * recent.iter().filter(|&&(pb, pc)| pb == bucket && pc == c).count() as f32;
+            }
+            if w > best.1 {
+                best = (c, w);
+            }
+        }
+        let c = best.0;
+        if c == END_OF_SAMPLE {
+            return (out, StopReason::EndByte);
+        }
+        for (m, h) in [(&mut *mc, &mut hc), (&mut *mu, &mut hu)] {
+            m.update_delimiter_depth(c);
+            m.advance_generation_cursor(c);
+            h.copy_within(1..HISTORY_LEN, 0);
+            h[HISTORY_LEN - 1] = c;
+        }
+        out.push(c);
+        recent.push((bucket, c));
+        if ends_with_protocol_marker(&out) {
+            out.truncate(out.len() - 4);
+            return (out, StopReason::Marker);
+        }
+    }
+    (out, StopReason::Length)
 }
