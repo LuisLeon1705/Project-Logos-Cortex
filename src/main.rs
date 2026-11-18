@@ -5,6 +5,7 @@ pub mod cortex_gpu;
 #[cfg(feature = "gpu")]
 pub mod cortex_train;
 pub mod datasets;
+pub mod diagnose;
 pub mod memory;
 pub mod trainer;
 
@@ -37,6 +38,8 @@ COMANDOS
   chat                      Conversación interactiva
   preguntar "texto"         Hace una sola pregunta
   continuar "texto"         Continúa un texto libre (cuento, código) sin formato pregunta/respuesta
+  diagnosticar              Con Córtex: cuánto depende cada respuesta de su pregunta, dónde
+                            está la pérdida y por qué las respuestas terminan (no entrena)
   estado                    Muestra el cerebro guardado, los datasets y el progreso
   ayuda                     Muestra esta ayuda
 
@@ -522,6 +525,11 @@ fn run() -> Result<()> {
             let out = t.continue_text(&text, cli.largo.unwrap_or(400));
             println!("\n{}{}\n", text, out);
             Ok(())
+        }
+        "diagnosticar" => {
+            let mut sources = open_sources(&cli)?;
+            let mut t = trained_trainer(&cli)?;
+            t.diagnose(&mut sources, cli.muestras.unwrap_or(30))
         }
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),

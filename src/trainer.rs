@@ -1173,14 +1173,39 @@ pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut Co
 /// far (deterministic, no `rand`). With `stop_at_end`, generation also ends when the model
 /// writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the marker is
 /// not part of the answer.
+/// When the end byte may be chosen while generating (diagnostics; the default allows it always).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EndRule {
+    /// The end byte is excluded unless its probability (softmax of the potentials) reaches this.
+    pub(crate) min_prob: f32,
+    /// The end byte is excluded before this many bytes.
+    pub(crate) min_len: usize,
+}
+
 pub(crate) fn generate_answer(
+    mem: &mut Memory,
+    cx: Option<(&Cortex, &mut CortexState)>,
+    max_len: usize,
+    stop_at_end: bool,
+    temperature: f32,
+    seed: u64,
+) -> (Vec<u8>, StopReason) {
+    let (b, r, _) = generate_answer_rule(mem, cx, max_len, stop_at_end, temperature, seed, EndRule::default());
+    (b, r)
+}
+
+/// [`generate_answer`] with an [`EndRule`]; also returns the probability of the end byte at
+/// the last step (when it stopped by itself, how sure it was).
+pub(crate) fn generate_answer_rule(
     mem: &mut Memory,
     mut cx: Option<(&Cortex, &mut CortexState)>,
     max_len: usize,
     stop_at_end: bool,
     temperature: f32,
     seed: u64,
-) -> (Vec<u8>, StopReason) {
+    rule: EndRule,
+) -> (Vec<u8>, StopReason, f32) {
+    let mut p_end = 0.0f32;
     let snapshot = GenerationSnapshot {
         conv_history: mem.conv_history,
         brace_depth: mem.brace_depth,
@@ -1220,6 +1245,12 @@ pub(crate) fn generate_answer(
             None => mem.predict(&probe_history),
         };
         let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
+        {
+            let m = potentials.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+            let z: f32 = potentials.iter().map(|&v| (v - m).exp()).sum();
+            p_end = (potentials[END_OF_SAMPLE as usize] - m).exp() / z;
+        }
+        let end_allowed = out_bytes.len() >= rule.min_len && p_end >= rule.min_prob;
 
         // Anti-loop penalty, relative to the scale of the potentials: half the gap between the
         // best and the mean candidate, once per earlier time this byte followed the same
@@ -1235,6 +1266,9 @@ pub(crate) fn generate_answer(
             waves[b] = f32::NEG_INFINITY;
             // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
             if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+                continue;
+            }
+            if cand == END_OF_SAMPLE && !end_allowed {
                 continue;
             }
             let mut wave = base_p;
@@ -1283,7 +1317,7 @@ pub(crate) fn generate_answer(
     mem.brace_depth = snapshot.brace_depth;
     mem.paren_depth = snapshot.paren_depth;
     mem.bracket_depth = snapshot.bracket_depth;
-    (out_bytes, reason)
+    (out_bytes, reason, p_end)
 }
 
 /// Potentials of every evaluation configuration before one held-out byte.
@@ -1372,7 +1406,7 @@ impl EvalAcc {
 }
 
 /// Negative log-likelihood (nats) of `target` under softmax(potentials / temperature).
-fn nll_at(potentials: &[f32; BYTE_VOCAB], target: u8, temperature: f64) -> f64 {
+pub(crate) fn nll_at(potentials: &[f32; BYTE_VOCAB], target: u8, temperature: f64) -> f64 {
     let inv_t = 1.0 / temperature;
     let max = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) as f64;
     let sum: f64 = potentials
@@ -1577,20 +1611,20 @@ fn content_words(words: &[String]) -> std::collections::HashSet<&str> {
 
 /// Measures of generated answers against the real held-out answers.
 #[derive(Default)]
-struct GenAcc {
-    n: u64,
-    end_byte: u64,
-    marker: u64,
-    length: u64,
-    lang_n: u64,
-    lang_ok: u64,
-    f1_sum: f64,
-    rep_sum: f64,
-    len_sum: u64,
+pub(crate) struct GenAcc {
+    pub(crate) n: u64,
+    pub(crate) end_byte: u64,
+    pub(crate) marker: u64,
+    pub(crate) length: u64,
+    pub(crate) lang_n: u64,
+    pub(crate) lang_ok: u64,
+    pub(crate) f1_sum: f64,
+    pub(crate) rep_sum: f64,
+    pub(crate) len_sum: u64,
 }
 
 impl GenAcc {
-    fn add(&mut self, answer: &str, reference: &str, reason: StopReason) {
+    pub(crate) fn add(&mut self, answer: &str, reference: &str, reason: StopReason) {
         self.n += 1;
         match reason {
             StopReason::EndByte => self.end_byte += 1,

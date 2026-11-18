@@ -240,6 +240,12 @@ impl Cortex {
     /// Like [`Self::step`], also returning the cortex's own head (`W_out h + b_out`, without
     /// the tables).
     pub fn step_full(&self, state: &mut CortexState, in_byte: u8, feat: &[f32], logp: &[f32], flags: i32) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB]) {
+        let (full, own, _) = self.step_diag(state, in_byte, feat, logp, flags);
+        (full, own)
+    }
+
+    /// Like [`Self::step_full`], also returning the table gates `g_k` (diagnostics).
+    pub fn step_diag(&self, state: &mut CortexState, in_byte: u8, feat: &[f32], logp: &[f32], flags: i32) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB], Vec<f32>) {
         let lay = &self.layout;
         let Dims { d, e, f, k, .. } = lay.dims;
         let g = 3 * d;
@@ -301,14 +307,16 @@ impl Cortex {
             logits[b] += p[lay.b_out + b];
         }
         let own = logits;
+        let mut gates = vec![0.0f32; k];
         for kk in 0..k {
             let gk = softplus(graw[kk] + p[lay.b_g + kk]);
+            gates[kk] = gk;
             let row = &logp[kk * BYTE_VOCAB..(kk + 1) * BYTE_VOCAB];
             for b in 0..BYTE_VOCAB {
                 logits[b] += gk * row[b];
             }
         }
-        (logits, own)
+        (logits, own, gates)
     }
 
     /// Writes the cortex block (dims, parameters, AdamW state).
