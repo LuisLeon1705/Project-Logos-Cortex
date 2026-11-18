@@ -599,7 +599,7 @@ impl LogosTrainer {
     /// Potentials become probabilities with a softmax whose temperature is fitted on one half of
     /// the held-out samples (calibration) and reported on the other half, so the reported
     /// bits per byte never see their own fitting data.
-    pub fn evaluate(&mut self, sources: &mut [WeightedSource], samples_per_source: usize) -> Result<()> {
+    pub fn evaluate(&mut self, sources: &mut [WeightedSource], samples_per_source: usize, gen_len: usize) -> Result<()> {
         self.memory.learning_enabled = false;
         let cfg_names = self.eval_configs();
         let n_cfg = cfg_names.len();
@@ -671,6 +671,13 @@ impl LogosTrainer {
                     let (pots, target, in_answer, hits) = (&r.pots, r.target, r.in_answer, r.hits);
                     let predicted = argmax(&pots[0]);
                     acc.bytes += 1;
+                    if in_answer && target == END_OF_SAMPLE {
+                        let nll = nll_at(&pots[0], target, temps[0]);
+                        acc.end_n += 1;
+                        acc.end_bits += nll / std::f64::consts::LN_2;
+                        acc.end_prob += (-nll).exp();
+                        acc.end_hits += (predicted == target) as u64;
+                    }
                     for (h, &x) in hit_counts.iter_mut().zip(hits.iter()) {
                         *h += x as u64;
                     }
@@ -763,14 +770,39 @@ impl LogosTrainer {
             .collect();
         println!("  Ocupación de las tablas dispersas: {}", occ.join(" | "));
         let names: Vec<String> = sources.iter().map(|ws| ws.source.name.clone()).collect();
-        self.generation_report(&names, &report, temps[0] as f32);
+        let end_n = grand.end_n.max(1) as f64;
+        println!(
+            "\n  FIN DE RESPUESTA (byte 0x03 justo al final de las {} respuestas reales, texto real delante):\n  {:.2} bits de media; es el byte más probable en el {:.0} % de los casos; probabilidad media {:.3}",
+            grand.end_n,
+            grand.end_bits / end_n,
+            100.0 * grand.end_hits as f64 / end_n,
+            grand.end_prob / end_n
+        );
+        self.generation_report(&names, &report, temps[0] as f32, gen_len);
         Ok(())
     }
 
     /// Answers every held-out question with several decodings and measures the answers
     /// against the real ones (see [`GenAcc`]).
-    fn generation_report(&mut self, names: &[String], report: &[Vec<String>], fitted_temp: f32) {
-        println!("\n  GENERACIÓN: respuestas a las preguntas reservadas (hasta {} bytes cada una)", GEN_EVAL_LEN);
+    fn generation_report(&mut self, names: &[String], report: &[Vec<String>], fitted_temp: f32, gen_len: usize) {
+        // Length of the real answers, to read the "límite" column.
+        let mut ref_lens: Vec<usize> = report
+            .iter()
+            .flatten()
+            .filter_map(|smp| smp.find(" R: ").map(|i| smp[i + 4..].trim_end_matches(char::from(END_OF_SAMPLE)).len()))
+            .collect();
+        ref_lens.sort_unstable();
+        println!("\n  GENERACIÓN: respuestas a las preguntas reservadas (hasta {} bytes cada una)", gen_len);
+        if !ref_lens.is_empty() {
+            let over = ref_lens.iter().filter(|&&l| l > gen_len).count();
+            println!(
+                "  Respuestas reales: mediana {} bytes, media {:.0}; el {:.0} % pasa de {} bytes.",
+                ref_lens[ref_lens.len() / 2],
+                ref_lens.iter().sum::<usize>() as f64 / ref_lens.len() as f64,
+                100.0 * over as f64 / ref_lens.len() as f64,
+                gen_len
+            );
+        }
         println!("  fin = cómo terminó (byte de fin / empezó otro turno ' R: ' o ' P: ' / llegó al límite);");
         println!("  idioma = mismo idioma que la respuesta real; F1 = palabras de contenido en común con ella;");
         println!("  repet. = trigramas de palabras repetidos dentro de la respuesta. Compara versiones, no es nota absoluta.");
@@ -779,6 +811,7 @@ impl LogosTrainer {
             "decodificación", "n", "0x03", "turno", "límite", "idioma", "F1", "repet.", "bytes"
         );
         let mut examples: Vec<String> = Vec::new();
+        let mut per_dataset: Vec<String> = Vec::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
             let label = if factor == 0.0 {
                 "voraz".to_string()
@@ -804,17 +837,24 @@ impl LogosTrainer {
                         let cx = self.cortex.as_ref().zip(st.as_mut());
                         let mut cx = cx;
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
-                        generate_answer(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), GEN_EVAL_LEN, true, temperature, self.seed)
+                        generate_answer(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed)
                     })
                     .collect();
+                let (mut ds_n, mut ds_end, mut ds_len) = (0usize, 0usize, 0usize);
                 for (k, ((question, reference), (bytes, reason))) in qa.iter().zip(answers).enumerate() {
                     let answer = String::from_utf8_lossy(&bytes).into_owned();
+                    ds_n += 1;
+                    ds_end += (reason != StopReason::Length) as usize;
+                    ds_len += bytes.len();
                     acc.add(&answer, reference, reason);
                     if k == 0 {
                         let short: String = answer.trim().chars().take(150).collect();
                         let q: String = question.chars().take(70).collect();
                         examples.push(format!("  [{}] {} | {}\n      → {}", label, names[si], q, short.replace('\n', " ")));
                     }
+                }
+                if factor == 0.0 && ds_n > 0 {
+                    per_dataset.push(format!("{} {:.0} % ({:.0} B)", names[si], 100.0 * ds_end as f64 / ds_n as f64, ds_len as f64 / ds_n as f64));
                 }
             }
             if acc.n == 0 {
@@ -834,6 +874,9 @@ impl LogosTrainer {
                 100.0 * acc.rep_sum / acc.n as f64,
                 acc.len_sum as f64 / acc.n as f64
             );
+        }
+        if !per_dataset.is_empty() {
+            println!("  Terminan solas (voraz) por dataset: {}", per_dataset.join(" | "));
         }
         if !examples.is_empty() {
             println!("\n  Ejemplos (primera pregunta reservada de cada dataset):");
@@ -1269,6 +1312,11 @@ const ABLATIONS: [(&str, &[usize]); 7] = [
 const CALIBRATION_BYTES_PER_SOURCE: usize = 3000;
 
 struct EvalAcc {
+    /// The end byte at the real end of answers: count, bits, argmax hits, probability.
+    end_n: u64,
+    end_bits: f64,
+    end_hits: u64,
+    end_prob: f64,
     bytes: u64,
     swarm_hits: u64,
     constant_hits: u64,
@@ -1282,6 +1330,10 @@ struct EvalAcc {
 impl EvalAcc {
     fn new(n: usize) -> Self {
         Self {
+            end_n: 0,
+            end_bits: 0.0,
+            end_hits: 0,
+            end_prob: 0.0,
             bytes: 0,
             swarm_hits: 0,
             constant_hits: 0,
@@ -1302,6 +1354,10 @@ impl EvalAcc {
         self.answer_nll[k] / std::f64::consts::LN_2 / self.answer_bytes.max(1) as f64
     }
     fn add(&mut self, o: &EvalAcc) {
+        self.end_n += o.end_n;
+        self.end_bits += o.end_bits;
+        self.end_hits += o.end_hits;
+        self.end_prob += o.end_prob;
         self.bytes += o.bytes;
         self.swarm_hits += o.swarm_hits;
         self.constant_hits += o.constant_hits;
@@ -1435,8 +1491,8 @@ fn visible(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Longest answer generated per held-out question in `evaluar`.
-const GEN_EVAL_LEN: usize = 400;
+/// Longest answer generated per held-out question in `evaluar` (`--largo` changes it).
+pub const GEN_EVAL_LEN: usize = 400;
 /// Decodings compared in `evaluar`: 0 = greedy, otherwise a multiple of the fitted temperature.
 /// At 1.0 the answers fill with rare bytes and broken UTF-8 (measured: 0.007 F1 vs 0.017
 /// greedy), so it is not compared any more.

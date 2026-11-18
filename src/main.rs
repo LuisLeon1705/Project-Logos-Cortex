@@ -64,7 +64,8 @@ OPCIONES
                             (sin lo de cuántas veces), unica (un solo vector) o fija
                             (pesos iniciales, sin aprender)
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
-  --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar: 400).
+  --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar y
+                            evaluar: 400).
                             La respuesta termina antes si el modelo emite su fin de turno.
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
@@ -504,7 +505,7 @@ fn run() -> Result<()> {
             let mut sources = open_sources(&cli)?;
             let mut t = trained_trainer(&cli)?;
             // Never saved afterwards: evaluation must not change the brain on disk.
-            t.evaluate(&mut sources, cli.muestras.unwrap_or(30))
+            t.evaluate(&mut sources, cli.muestras.unwrap_or(30), cli.largo.unwrap_or(trainer::GEN_EVAL_LEN))
         }
         "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(800), cli.detalles),
         "preguntar" => {
