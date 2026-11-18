@@ -73,7 +73,12 @@ OPCIONES
   --guia <α>                Con Córtex (chat, preguntar, evaluar): guía por contraste con la
                             pregunta, (1+a)·logits(con) − a·logits(sin), con a = α, α/2, α/4
                             en los 3 primeros bytes de cada palabra y 0 después. Por defecto
-                            2 en chat y preguntar, 0 en evaluar; 0 = apagada
+                            2 en chat y preguntar, 0 en evaluar; 0 = apagada. Con la guía:
+                            el peso sigue 1, .6, .35, .2 y .1 hasta acabar la palabra
+                            (--guia-corta: 1, .5, .25 y 0 desde el 4.o byte),
+                            --releer N (al empezar palabra, completa la palabra por las N
+                            mejores ramas si están reñidas y elige la más probable),
+                            --inhibir x (resta x a ramas que repiten una palabra ya escrita)
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
   --cortex                  Entrena el Córtex Latente en la GPU (binario con la feature gpu) junto
@@ -122,6 +127,9 @@ struct Cli {
     apagar: Vec<String>,
     largo: Option<usize>,
     guia: Option<f32>,
+    guia_corta: bool,
+    releer: Option<usize>,
+    inhibir: Option<f32>,
     cortex: bool,
     flujos: Option<usize>,
     micro: Option<usize>,
@@ -196,6 +204,9 @@ fn parse_cli() -> Result<Cli> {
             "--tramo-respuesta" => cli.tramo_respuesta = Some(value(&mut i, a)?.parse().context("--tramo-respuesta")?),
             "--peso-pregunta" => cli.peso_pregunta = Some(value(&mut i, a)?.parse().context("--peso-pregunta")?),
             "--q-capas" => cli.q_capas = Some(value(&mut i, a)?.parse().context("--q-capas")?),
+            "--guia-corta" | "--guía-corta" => cli.guia_corta = true,
+            "--releer" => cli.releer = Some(value(&mut i, a)?.parse().context("--releer")?),
+            "--inhibir" => cli.inhibir = Some(value(&mut i, a)?.parse().context("--inhibir")?),
             "--guia" | "--guía" => cli.guia = Some(value(&mut i, a)?.parse().context("--guia")?),
             "--largo" | "--max-bytes" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
@@ -308,7 +319,13 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     // Guía 2 por defecto al conversar (F1 0.051 -> 0.072 con el cerebro de 140 MB); en evaluar,
     // 0 salvo que se pida, para que las cifras sigan siendo comparables.
     let chatting = matches!(cli.command.as_str(), "chat" | "preguntar");
-    trainer.guidance = cli.guia.unwrap_or(if chatting { 2.0 } else { 0.0 });
+    trainer.guide_opts = trainer::GuideOptions {
+        alpha: cli.guia.unwrap_or(if chatting { 2.0 } else { 0.0 }),
+        // Cola larga por defecto: F1 0.072 -> 0.090 y cierre 91 -> 97 % (140 MB).
+        tail: !cli.guia_corta,
+        rerank: cli.releer.unwrap_or(0),
+        inhibit: cli.inhibir.unwrap_or(0.0),
+    };
     trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
     for name in &cli.apagar {
         let i = memory::COMPONENT_NAMES

@@ -344,3 +344,19 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
 - El límite de respuesta en `chat` y `preguntar` sube a 2 000 bytes (`--largo` o `--max-bytes`).
 - La guía duplica el cálculo por byte: dos pasos del Córtex en la CPU.
 
+**Fase 1 del plan de escalado: foco y selección al decodificar** (cerebro de 140 MB, 150 preguntas, `--guia 2`):
+
+| Variante | Cierre | Idioma | F1 | «¿Cuántos minutos hay en 24 horas?» |
+|---|---:|---:|---:|---|
+| decaimiento en 3 bytes (1, .5, .25, 0) | 91 % | 97 % | 0.072 | «Hay 144 y 65 días hay 1440 minutos.» |
+| **cola larga (1, .6, .35, .2, luego .1 hasta acabar la palabra)** | **97 %** | **97 %** | **0.090** | **«Hay 1440 minutos en 24 horas.»** |
+| cola + relectura de palabra (2 ramas) | 97 % | 88 % | 0.074 | «Hay 1440 minutos en 24 horas.» |
+| cola + relectura 2 + inhibición de retorno 0.5 | 98 % | 81 % | 0.075 | igual |
+| cola + relectura 3 + inhibición 0.5 | 95 % | 88 % | 0.109 | igual |
+| decaimiento en 3 bytes + relectura 2 + inhibición 0.5 | 81 % | 81 % | 0.057 | «Hay 144 pulgadas cuadradas…» |
+
+- **Relectura** (`--releer N`): al empezar palabra, si las dos primeras letras candidatas están reñidas (la segunda tiene ≥ 30 % de la probabilidad de la primera), completa la palabra por las N mejores ramas y elige la de mayor log-probabilidad media.
+- **Inhibición de retorno** (`--inhibir x`): resta `x` a las ramas que repiten una palabra de 4 letras o más ya escrita en la respuesta; con `x` > 0 se relee en cada inicio de palabra.
+- La **cola larga** mejora todo y es el valor por defecto con la guía (`--guia-corta` vuelve a la anterior).
+- La relectura y la inhibición dan el F1 más alto (0.109), pero el idioma correcto baja al 81–88 %. Quedan como opciones, apagadas.
+

@@ -108,8 +108,9 @@ pub struct LogosTrainer {
     pub cortex: Option<crate::cortex::Cortex>,
     /// Recurrent state of the cortex during chat and generation.
     pub cortex_state: Option<CortexState>,
-    /// Contrastive guidance on the question when answering (`--guia α`; 0 = off).
-    pub guidance: f32,
+    /// Contrastive guidance and word reranking when answering (`--guia`, `--guia-cola`,
+    /// `--releer`, `--inhibir`; alpha 0 = off).
+    pub guide_opts: GuideOptions,
 }
 
 /// Small piece of `Memory` state that generation temporarily modifies.
@@ -143,7 +144,7 @@ impl LogosTrainer {
             seed: 1,
             cortex: None,
             cortex_state: None,
-            guidance: 0.0,
+            guide_opts: GuideOptions::default(),
         }
     }
 
@@ -816,8 +817,9 @@ impl LogosTrainer {
         let mut examples: Vec<String> = Vec::new();
         let mut per_dataset: Vec<String> = Vec::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
-            let label = if factor == 0.0 && self.guidance > 0.0 {
-                format!("voraz + guía α={}", self.guidance)
+            let label = if factor == 0.0 && self.guide_opts.alpha > 0.0 {
+                let o = self.guide_opts;
+                format!("voraz+guía {}{}{}{}", o.alpha, if o.tail { "" } else { " corta" }, if o.rerank >= 2 { format!(" rel{}", o.rerank) } else { String::new() }, if o.inhibit > 0.0 { format!(" inh{}", o.inhibit) } else { String::new() })
             } else if factor == 0.0 {
                 "voraz".to_string()
             } else {
@@ -842,8 +844,9 @@ impl LogosTrainer {
                         let cx = self.cortex.as_ref().zip(st.as_mut());
                         let mut cx = cx;
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
-                        let mut uncond = guidance_side(&mem, self.cortex.as_ref(), self.guidance);
-                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: self.guidance, mem: m, st: s });
+                        let o = self.guide_opts;
+                        let mut uncond = guidance_side(&mem, self.cortex.as_ref(), o.alpha);
+                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit });
                         let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
                         (b, r)
                     })
@@ -1016,8 +1019,9 @@ impl LogosTrainer {
             self.cortex_state = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
         }
         let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
-        let mut uncond = guidance_side(&self.memory, self.cortex.as_ref(), self.guidance);
-        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: self.guidance, mem: m, st: s });
+        let o = self.guide_opts;
+        let mut uncond = guidance_side(&self.memory, self.cortex.as_ref(), o.alpha);
+        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit });
         let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed, EndRule::default(), guide);
         (b, r)
     }
@@ -1203,18 +1207,132 @@ pub(crate) struct Guide<'a> {
     pub(crate) alpha: f32,
     pub(crate) mem: &'a mut Memory,
     pub(crate) st: &'a mut CortexState,
+    /// Long tail of the in-word decay (1, 0.6, 0.35, 0.2, then 0.1 until the word ends).
+    pub(crate) tail: bool,
+    /// Word reranking: at a word start, roll out the word for the best `rerank` first bytes and
+    /// keep the one with the highest mean log-probability (0 or 1 = off).
+    pub(crate) rerank: usize,
+    /// Inhibition of return: score subtracted from a rolled-out word (4+ letters) already
+    /// written in this answer.
+    pub(crate) inhibit: f32,
+}
+
+/// Decoding options of the guidance (`--guia`, `--guia-cola`, `--releer`, `--inhibir`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuideOptions {
+    pub alpha: f32,
+    pub tail: bool,
+    pub rerank: usize,
+    pub inhibit: f32,
+}
+
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b >= 0x80
+}
+
+/// Guided potentials (no anti-loop penalty) for the rollouts of word reranking.
+#[allow(clippy::too_many_arguments)]
+fn guided_potentials(
+    c: &Cortex,
+    mem: &Memory,
+    st: &mut CortexState,
+    h: &[u8; HISTORY_LEN],
+    gmem: &Memory,
+    gst: &mut CortexState,
+    gh: &[u8; HISTORY_LEN],
+    alpha: f32,
+    tail: bool,
+    feat: &mut [f32],
+    logp: &mut [f32],
+) -> [f32; BYTE_VOCAB] {
+    let lc = cortex_potentials(c, mem, st, h, feat, logp);
+    if alpha <= 0.0 {
+        return lc;
+    }
+    let lu = cortex_potentials(c, gmem, gst, gh, feat, logp);
+    let a = alpha * word_decay(h, tail);
+    let mut pot = [0.0f32; BYTE_VOCAB];
+    for b in 0..BYTE_VOCAB {
+        pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+    }
+    pot
+}
+
+/// Greedy rollout of the word that starts with `first` (until the next non-word byte, at most
+/// 12 more bytes) on copies of both states. Returns the word (lowercased) and the mean
+/// log-probability of its bytes and of the byte that ends it. The streams are left as found.
+#[allow(clippy::too_many_arguments)]
+fn rollout_word(
+    c: &Cortex,
+    mem: &mut Memory,
+    st: &CortexState,
+    h0: &[u8; HISTORY_LEN],
+    g: &mut Guide<'_>,
+    gh0: &[u8; HISTORY_LEN],
+    first: u8,
+    first_lp: f32,
+    feat: &mut [f32],
+    logp: &mut [f32],
+) -> (Vec<u8>, f32) {
+    let snap = (mem.conv_history, mem.brace_depth, mem.paren_depth, mem.bracket_depth);
+    let gsnap = (g.mem.conv_history, g.mem.brace_depth, g.mem.paren_depth, g.mem.bracket_depth);
+    let (mut st2, mut gst2) = (st.clone(), g.st.clone());
+    let (mut h, mut gh) = (*h0, *gh0);
+    let mut word = vec![first.to_ascii_lowercase()];
+    let (mut lp_sum, mut n) = (first_lp, 1usize);
+    let mut b = first;
+    for _ in 0..12 {
+        mem.update_delimiter_depth(b);
+        mem.advance_generation_cursor(b);
+        g.mem.update_delimiter_depth(b);
+        g.mem.advance_generation_cursor(b);
+        h.copy_within(1..HISTORY_LEN, 0);
+        h[HISTORY_LEN - 1] = b;
+        gh.copy_within(1..HISTORY_LEN, 0);
+        gh[HISTORY_LEN - 1] = b;
+        let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.tail, feat, logp);
+        let m = pot.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+        let z: f32 = pot.iter().map(|&v| (v - m).exp()).sum();
+        let mut next = b' ';
+        let mut best = f32::NEG_INFINITY;
+        for (k, &v) in pot.iter().enumerate() {
+            let cand = k as u8;
+            if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+                continue;
+            }
+            if v > best {
+                best = v;
+                next = cand;
+            }
+        }
+        lp_sum += best - m - z.ln();
+        n += 1;
+        if !is_word_byte(next) {
+            break;
+        }
+        word.push(next.to_ascii_lowercase());
+        b = next;
+    }
+    mem.conv_history = snap.0;
+    mem.brace_depth = snap.1;
+    mem.paren_depth = snap.2;
+    mem.bracket_depth = snap.3;
+    g.mem.conv_history = gsnap.0;
+    g.mem.brace_depth = gsnap.1;
+    g.mem.paren_depth = gsnap.2;
+    g.mem.bracket_depth = gsnap.3;
+    (word, lp_sum / n as f32)
 }
 
 /// Guidance weight by position in the current word: 1, 1/2, 1/4 for its first three bytes
 /// (0 = the next byte starts a word), then 0.
-fn word_decay(history: &[u8; HISTORY_LEN]) -> f32 {
-    let letter = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80;
-    let pos = history.iter().rev().take_while(|&&b| letter(b)).count();
-    match pos {
-        0 => 1.0,
-        1 => 0.5,
-        2 => 0.25,
-        _ => 0.0,
+fn word_decay(history: &[u8; HISTORY_LEN], tail: bool) -> f32 {
+    let pos = history.iter().rev().take_while(|&&b| is_word_byte(b)).count();
+    if tail {
+        [1.0, 0.6, 0.35, 0.2].get(pos).copied().unwrap_or(0.1)
+    } else {
+        [1.0, 0.5, 0.25].get(pos).copied().unwrap_or(0.0)
     }
 }
 
@@ -1277,6 +1395,9 @@ pub(crate) fn generate_answer_rule(
     let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
     let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
     let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+    // Content words already written in this answer (inhibition of return) and the current one.
+    let mut written: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut cur_word: Vec<u8> = Vec::new();
 
     for step in 0..max_len {
         let potentials = match cx.as_mut() {
@@ -1289,7 +1410,7 @@ pub(crate) fn generate_answer_rule(
         let potentials = match (guide.as_mut(), cx.as_ref()) {
             (Some(g), Some((c, _))) if g.alpha > 0.0 && mem.in_response_segment => {
                 let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp);
-                let a = g.alpha * word_decay(&probe_history);
+                let a = g.alpha * word_decay(&probe_history, g.tail);
                 let mut pot = [0.0f32; BYTE_VOCAB];
                 for b in 0..BYTE_VOCAB {
                     pot[b] = (1.0 + a) * potentials[b] - a * lu[b];
@@ -1340,13 +1461,53 @@ pub(crate) fn generate_answer_rule(
             }
         }
 
-        let chosen = if temperature > 0.0 {
+        let mut chosen = if temperature > 0.0 {
             let z = splitmix64(splitmix64(stream_hash ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seed);
             let u = (z >> 11) as f64 / (1u64 << 53) as f64;
             sample_from_waves(&waves, best_score, temperature, u)
         } else {
             best_b
         };
+
+        // Word reranking at a word start (greedy only): roll out the word of the best first
+        // bytes when they are close (or always, with inhibition of return) and keep the best.
+        let at_word_start = !is_word_byte(probe_history[HISTORY_LEN - 1]);
+        if let (Some((c, st)), Some(g)) = (cx.as_mut(), guide.as_mut()) {
+            if temperature <= 0.0 && g.rerank >= 2 && mem.in_response_segment && at_word_start && is_word_byte(chosen) {
+                let m = best_score;
+                let z: f32 = waves.iter().filter(|v| v.is_finite()).map(|&v| (v - m).exp()).sum();
+                let mut cands: Vec<(u8, f32)> = (0..BYTE_VOCAB)
+                    .filter(|&b| waves[b].is_finite() && is_word_byte(b as u8))
+                    .map(|b| (b as u8, waves[b]))
+                    .collect();
+                cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+                cands.truncate(g.rerank);
+                let contested = cands.len() >= 2 && (cands[1].1 - cands[0].1).exp() >= 0.3;
+                if contested || g.inhibit > 0.0 {
+                    let mut best_c = (chosen, f32::NEG_INFINITY);
+                    for &(b, w) in &cands {
+                        let lp = w - m - z.ln();
+                        let (word, mean_lp) = rollout_word(c, mem, st, &probe_history, g, &guide_history, b, lp, &mut feat, &mut logp);
+                        let mut score = mean_lp;
+                        if word.len() >= 4 && written.contains(&word) {
+                            score -= g.inhibit;
+                        }
+                        if score > best_c.1 {
+                            best_c = (b, score);
+                        }
+                    }
+                    chosen = best_c.0;
+                }
+            }
+        }
+        if is_word_byte(chosen) {
+            cur_word.push(chosen.to_ascii_lowercase());
+        } else {
+            if cur_word.len() >= 4 {
+                written.insert(std::mem::take(&mut cur_word));
+            }
+            cur_word.clear();
+        }
 
         if chosen == END_OF_SAMPLE && stop_at_end {
             reason = StopReason::EndByte;
