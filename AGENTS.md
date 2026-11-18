@@ -1,33 +1,33 @@
-# AGENTS.md — Guía de Contexto y Arquitectura para Agentes de IA
+# AGENTS.md — Guía de Contexto y Arquitectura para Agentes de IA (Logos-Cortex)
 
-Este documento contiene todo el contexto arquitectónico, las reglas inquebrantables, las decisiones matemáticas y el diagnóstico honesto del estado actual de **Project-Logos** para cualquier agente o desarrollador que continúe el trabajo en este repositorio.
+**Logos-Cortex** es la continuación de Project-Logos. Parte del `main` de Project-Logos del 17 de noviembre de 2026 (cerebro V6: 235 MB, 1.430 / 1.698 BPB) y cambia la parte densa: el enjambre caótico, el estado HDC de 8192 dimensiones y los 64 nodos hebbianos se sustituyen por un **Córtex Latente** recurrente entrenado por gradiente en la GPU. Las tablas de contexto dispersas (8.2 GiB) se quedan en la CPU y siguen aprendiendo por conteo exacto.
+
+El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada, está en [`docs/DISENO_CORTEX.md`](docs/DISENO_CORTEX.md). **Estado:** el código de `src/` sigue siendo V6. El Córtex aún no está implementado; las secciones 2 a 6 describen la base heredada de V6.
 
 ---
 
-## 1. Reglas Inquebrantables del Proyecto (System Spec)
-
-Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamente estas reglas:
+## 1. Reglas del proyecto (System Spec de Logos-Cortex)
 
 1. **NO es un LLM / Prohibido usar Atención $O(N^2)$:**
    - No introduzcas capas Transformer, *Self-Attention*, ni llamadas a APIs externas de LLMs.
+   - El Córtex es recurrente (GRU o MinGRU apiladas): coste lineal en la longitud y estado de tamaño fijo.
 2. **Prohibido usar Tokenizadores Pre-entrenados:**
-   - El sistema opera exclusivamente a nivel de bytes crudos (`u8` en `0..=255`).
+   - El sistema opera exclusivamente a nivel de bytes crudos (`u8` en `0..=255`). El Córtex recibe un byte por paso y predice el siguiente byte.
+   - Tampoco se usan embeddings ni pesos pre-entrenados externos: todo se aprende desde cero sobre los datasets de `datasets.json`.
 3. **Prohibido hacer Trampa con Plantillas o Clasificadores Fijos (`No Hardcoded Switchboards`):**
-   - **Importante:** En una iteración previa se intentó mapear el prompt del usuario a un `match` de 8 plantillas fijas (`resolve_chaotic_intent` / `ASSISTANT_SKILLS`). El usuario detectó esto inmediatamente al pedir *"Haz un juego de Tic Tac Toe"* y recibir *Conway's Game of Life*.
-   - **Regla de Oro:** Toda salida en `--chat` y `--ask` debe emerger **byte a byte** desde las tablas asociativas y proyecciones HDC aprendidas ([`HdcMemory::project_state_open_ended`](src/hdc_memory.rs)), jamás desde un `match` o selector de strings pre-escritos.
-4. **Prohibición de Poda (*No-Drop Law*):**
-   - Ningún estado caótico no ganador ni byte candidato descartado se elimina silenciosamente. Siempre debe absorberse mediante [`HdcMemory::absorb_discarded_state`](src/hdc_memory.rs) o [`HdcMemory::absorb_discarded_byte`](src/hdc_memory.rs) en `global_inertial_field` ($D = 8192$), incrementando `absorbed_ghost_states`.
-5. **Motor de 10 Cadenas Caóticas Deterministas (`K = 10`, Cero `rand`):**
-   - [`ChaosEngine`](src/chaos_engine.rs) ejecuta 10 trayectorias independientes usando mapas deterministas acoplados (Lorenz + Logístico + Tent) alimentados por la entropía del propio flujo de bytes. No se permite usar la crate `rand`. Se calculan en secuencia: medido con `logos medir`, repartirlas con Rayon por byte costaba más de lo que ganaba (112 µs y 95 µs frente a 78 µs).
-6. **Cero Backpropagation:**
-   - Todo ajuste de pesos es local: [`HdcMemory::apply_local_plasticity_full`](src/hdc_memory.rs) (tablas y proyección) y [`HdcMemory::update_mixer`](src/hdc_memory.rs) (mezcla de componentes, regresión logística de una capa sobre el byte real, sin propagar gradientes a otras capas ni en el tiempo; aprobado por el usuario como compatible con esta regla). Las tres fuerzas de Dinámica Vital modulan la plasticidad:
-     - Castigo por Disonancia ($\mathcal{L}_{\text{fric}}$)
-     - Recompensa por Curiosidad Epistémica ($R_{\text{cur}}$)
-     - Recompensa por Sincronización de Fase ($R_{\text{sync}}$)
+   - **Importante:** en una iteración previa se intentó mapear el prompt del usuario a un `match` de 8 plantillas fijas (`resolve_chaotic_intent` / `ASSISTANT_SKILLS`). El usuario detectó esto inmediatamente al pedir *"Haz un juego de Tic Tac Toe"* y recibir *Conway's Game of Life*.
+   - **Regla de Oro:** toda salida en `chat` y `preguntar` debe emerger **byte a byte** de la distribución que calcula el modelo (Córtex + tablas aprendidas), jamás de un `match` o de un selector de strings pre-escritos.
+4. **Backpropagation permitida solo dentro del Córtex Latente (GPU):**
+   - El Córtex se entrena con **BPTT truncado** (ventanas de 64 pasos), entropía cruzada sobre el byte real, recorte del gradiente y AdamW, todo en la GPU. El gradiente no sale del Córtex: no atraviesa las tablas ni más allá de la ventana (el estado recurrente pasa de una ventana a la siguiente sin gradiente).
+   - Las **tablas de contexto** (1, 2, 4, 7, 12, 24, 48 B, `pal2`, `palP`, `puente`) siguen aprendiendo solo por **conteo exacto** en la CPU, con admisión TinyLFU. El Córtex lee sus distribuciones como entradas fijas (`log P_k`), sin gradiente hacia ellas.
+5. **Determinismo sin la crate `rand`:**
+   - La inicialización de pesos y cualquier otro valor pseudoaleatorio sale de generadores deterministas con semilla (SplitMix64), como en V6. Misma semilla y mismos datos dan el mismo entrenamiento salvo el orden de las sumas en la GPU.
+6. **Medir antes de conservar:**
+   - Todo cambio se mide con `logos evaluar` (BPB total y en respuestas, ablación y generación) frente a la referencia, y solo se conserva si mejora. Referencias V6: 20 MB con 512 flujos 1.569 / 1.772; 235 MB 1.430 / 1.698 (cierre 41 %, idioma 84 %, F1 0.034). La generación se compara con al menos dos semillas (ruido: cierre ±4 puntos, F1 ±0.005, BPB ±0.002).
 
----
+**Reglas de V6 retiradas con sus módulos:** la *No-Drop Law* (absorción de estados descartados en `global_inertial_field`), el motor de 10 cadenas caóticas y las tres fuerzas de Dinámica Vital (fricción, curiosidad, sincronización). Dejan de aplicar cuando el Córtex sustituya a `ChaosEngine` y al estado HDC. Mientras ese código siga en `src/`, se mantiene tal cual para que la base V6 siga siendo medible.
 
-## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
+## 2. Mapa de la Memoria V6 (`src/hdc_memory.rs`; las tablas, el léxico y el puente se conservan en Logos-Cortex)
 
 El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~8.7 GB; los V2–V5 se rechazan) guarda:
 
