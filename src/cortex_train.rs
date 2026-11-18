@@ -34,13 +34,18 @@ pub struct CortexOptions {
     pub warmup: u64,
     pub seed: u64,
     pub tf32: bool,
+    /// Loss weight of the first `answer_span` bytes of every answer (`--peso-respuesta`).
+    pub answer_weight: f32,
+    pub answer_span: usize,
+    /// Loss weight of the question bytes (`--peso-pregunta`).
+    pub prompt_weight: f32,
     /// Layers that receive the question vector in a new cortex (see `Dims::q`).
     pub q_layers: usize,
 }
 
 impl Default for CortexOptions {
     fn default() -> Self {
-        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1 }
+        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1, answer_weight: 1.0, answer_span: 64, prompt_weight: 1.0 }
     }
 }
 
@@ -52,6 +57,7 @@ struct HostWindow {
     flags: Vec<i32>,
     feat: Vec<f32>,
     logp: Vec<f32>,
+    weight: Vec<f32>,
     bytes: u64,
 }
 
@@ -63,6 +69,7 @@ impl HostWindow {
             flags: vec![0; rows],
             feat: vec![0.0; rows * f],
             logp: vec![0.0; rows * K_TABLES * BYTE_VOCAB],
+            weight: vec![1.0; rows],
             bytes: 0,
         }
     }
@@ -78,7 +85,7 @@ unsafe impl<T> Sync for SyncPtr<T> {}
 fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, step0: u64) {
     let (micro, window, f) = (opts.micro, opts.window, dims.f);
     let kv = K_TABLES * BYTE_VOCAB;
-    let ptrs = (SyncPtr(w.in_byte.as_mut_ptr()), SyncPtr(w.target.as_mut_ptr()), SyncPtr(w.flags.as_mut_ptr()), SyncPtr(w.feat.as_mut_ptr()), SyncPtr(w.logp.as_mut_ptr()));
+    let ptrs = (SyncPtr(w.in_byte.as_mut_ptr()), SyncPtr(w.target.as_mut_ptr()), SyncPtr(w.flags.as_mut_ptr()), SyncPtr(w.feat.as_mut_ptr()), SyncPtr(w.logp.as_mut_ptr()), SyncPtr(w.weight.as_mut_ptr()));
     let total: u64 = readers
         .par_iter_mut()
         .zip(carry.par_iter())
@@ -90,13 +97,14 @@ fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: 
             for t in 0..window {
                 let r = mb * micro * window + t * micro + j;
                 // SAFETY: row `r` belongs to stream `s` only.
-                let (inb, tgt, fl, feat, logp) = unsafe {
+                let (inb, tgt, fl, feat, logp, wt) = unsafe {
                     (
                         &mut *p.0.0.add(r),
                         &mut *p.1.0.add(r),
                         &mut *p.2.0.add(r),
                         std::slice::from_raw_parts_mut(p.3.0.add(r * f), f),
                         std::slice::from_raw_parts_mut(p.4.0.add(r * kv), kv),
+                        &mut *p.5.0.add(r),
                     )
                 };
                 let Some(&byte) = bytes.get(t) else {
@@ -116,6 +124,13 @@ fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: 
                 *inb = prev as i32;
                 *tgt = byte as i32;
                 *fl = flags;
+                *wt = if mem.in_response_segment && mem.answer_offset < opts.answer_span {
+                    opts.answer_weight
+                } else if mem.in_prompt_segment {
+                    opts.prompt_weight
+                } else {
+                    1.0
+                };
                 mem.read_byte(byte);
                 mem.apply_table_plasticity(&pre_history, byte);
                 n += 1;
@@ -271,6 +286,7 @@ impl LogosTrainer {
                         flags: &cur.flags[r.clone()],
                         feat: &cur.feat[r.start * dims.f..r.end * dims.f],
                         logp: &cur.logp[r.start * K_TABLES * BYTE_VOCAB..r.end * K_TABLES * BYTE_VOCAB],
+                        weight: &cur.weight[r.clone()],
                     };
                     if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
                         continue;

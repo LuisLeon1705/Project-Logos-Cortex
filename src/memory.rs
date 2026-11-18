@@ -207,6 +207,8 @@ pub struct Memory {
     /// The last two read bytes.
     pub prev_byte: u8,
     pub prev2_byte: u8,
+    /// Answer bytes read so far in the current answer (the offset of the next answer byte).
+    pub answer_offset: usize,
 }
 
 impl Memory {
@@ -246,6 +248,7 @@ impl Memory {
             total_steps_trained: 0,
             prev_byte: b' ',
             prev2_byte: b' ',
+            answer_offset: 0,
         }
     }
 
@@ -509,6 +512,7 @@ impl Memory {
         self.bracket_depth = 0;
         self.prev_byte = b' ';
         self.prev2_byte = b' ';
+        self.answer_offset = 0;
     }
 
     /// Updates structural delimiter balance (`{}`, `()`, `[]`) when a byte is read.
@@ -536,6 +540,7 @@ impl Memory {
         self.prev_conv_history = self.conv_history;
         self.prev_in_response = self.in_response_segment;
         self.update_conversational_topic_state(raw_prev1, x);
+        self.answer_offset = if !self.in_response_segment || !self.prev_in_response { 0 } else { self.answer_offset + 1 };
         self.history.copy_within(1..HISTORY_LEN, 0);
         self.history[HISTORY_LEN - 1] = x;
         if x == END_OF_SAMPLE {
@@ -952,6 +957,7 @@ impl Memory {
         self.bracket_depth = src.bracket_depth;
         self.prev_byte = src.prev_byte;
         self.prev2_byte = src.prev2_byte;
+        self.answer_offset = src.answer_offset;
     }
 }
 

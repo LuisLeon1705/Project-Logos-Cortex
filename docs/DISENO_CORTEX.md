@@ -293,3 +293,19 @@ Sin entrenar, sobre las 150 preguntas reservadas: BPB de los bytes de la respues
 
 El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no sube, y el BPB en respuestas empeora un poco (+0.014–0.020, en el borde del ruido entre semillas). Con ventanas de 256, el 25.6 % de los bytes de respuesta comparte ventana con su pregunta (frente al 7.4 %) sin ganar nada: el cuello de botella no era el camino del gradiente.
 
+**Pesos en la pérdida** (`--peso-respuesta x --tramo-respuesta N`, `--peso-pregunta y`; normalizada por la suma de pesos), 20 MB, semilla 1:
+
+| Variante | BPB total / resp. | Resp. 0–15 B | 16–63 B | Pregunta | Otra pregunta | Cierre | Idioma | F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| sin pesos (referencia) | 1.338 / 1.549 | 1.922 | 1.311 | 1.271 | +0.155 | 73 % | 92 % | 0.092 |
+| primeros 64 B de `R:` ×3 | 1.346 / 1.567 | 1.910 | 1.348 | 1.262 | +0.164 | 93 % | 92 % | 0.041 |
+| bytes de `P:` ×0.25 | 1.336 / 1.552 | 1.834 | 1.326 | 1.276 | +0.165 | 97 % | 99 % | 0.081 |
+
+- **Dar más peso al principio de la respuesta empeora:** apenas mejora los primeros 16 bytes y estropea los siguientes (+0.037). Descartado.
+- **Quitarle peso a la pregunta es casi gratis:**
+  - la pregunta solo empeora +0.005;
+  - los primeros 16 bytes de la respuesta mejoran 0.088;
+  - el modelo usa más `q` (+0.072 frente a +0.033).
+- Pero el BPB en respuestas queda igual y la dependencia total de la pregunta no sube. Falta confirmarlo con otra semilla antes de adoptarlo.
+- **Conclusión de los tres puntos:** ni más capas para `q`, ni más gradiente hacia la pregunta, ni reponderar la pérdida aumentan cuánto depende la respuesta de su pregunta (+0.14–0.17 BPB en todos los casos). La pregunta llega sobre todo por las tablas de palabras. Que el Córtex aprenda a sacar de ella el contenido de la respuesta parece pedir más datos de conversación (hoy 89 MB) o más capacidad, no otro camino para la información.
+

@@ -47,6 +47,8 @@ pub struct Batch<'a> {
     pub flags: &'a [i32],
     pub feat: &'a [f32],
     pub logp: &'a [f32],
+    /// Loss weight of each row (1 = normal).
+    pub weight: &'a [f32],
 }
 
 struct Funcs {
@@ -115,6 +117,7 @@ pub struct GpuCortex {
     flags: CudaSlice<i32>,
     feat: CudaSlice<f32>,
     logp: CudaSlice<f32>,
+    wt: CudaSlice<f32>,
     // Forward.
     x: CudaSlice<f32>,
     ya: CudaSlice<f32>,
@@ -276,6 +279,7 @@ impl GpuCortex {
             flags: stream.alloc_zeros::<i32>(n)?,
             feat: z(n * f)?,
             logp: z(n * k * V)?,
+            wt: z(n)?,
             x: z(n * xd)?,
             ya: z(n * d)?,
             yb: z(n * d)?,
@@ -325,14 +329,15 @@ impl GpuCortex {
         let (bm, t) = (self.bm, self.t);
         let n = bm * t;
         ensure!(batch.in_byte.len() == n && batch.logp.len() == n * k * V && batch.feat.len() == n * f, "tamaño de lote incorrecto");
-        let valid = batch.flags.iter().filter(|&&x| x & FLAG_VALID != 0).count();
-        let inv_count = 1.0f32 / valid.max(1) as f32;
+        let wsum: f64 = batch.flags.iter().zip(batch.weight).filter(|(f, _)| **f & FLAG_VALID != 0).map(|(_, w)| *w as f64).sum();
+        let inv_count = (1.0 / wsum.max(1e-6)) as f32;
         let s = self.stream.clone();
         s.memcpy_htod(batch.in_byte, &mut self.inb)?;
         s.memcpy_htod(batch.target, &mut self.tgt)?;
         s.memcpy_htod(batch.flags, &mut self.flags)?;
         s.memcpy_htod(batch.feat, &mut self.feat)?;
         s.memcpy_htod(batch.logp, &mut self.logp)?;
+        s.memcpy_htod(batch.weight, &mut self.wt)?;
         let lay = self.layout.clone();
         let (n_i, d_i, e_i, f_i, k_i, g_i, bm_i, t_i) = (n as i32, d as i32, e as i32, f as i32, k as i32, g as i32, bm as i32, t as i32);
         let v_i = V as i32;
@@ -391,7 +396,7 @@ impl GpuCortex {
         launch!(s, &self.f.fill_rows, grid(n * k), &mut self.gr, &self.params.slice(p(lay.b_g, k)), &n_i, &k_i);
         gemm(&self.blas, false, true, n, k, d, &self.hh, d, &self.params.slice(p(lay.w_g, k * d)), d, 1.0, &mut self.gr, k)?;
         let aux_w = self.hyper.aux_weight;
-        launch!(s, &self.f.loss_fwd_bwd, rows(n), &mut self.log, &mut self.gr, &self.logp, &self.tgt, &self.flags, &k_i, &inv_count, &aux_w, &mut self.acc);
+        launch!(s, &self.f.loss_fwd_bwd, rows(n), &mut self.log, &mut self.gr, &self.logp, &self.tgt, &self.flags, &self.wt, &k_i, &inv_count, &aux_w, &mut self.acc);
 
         // ---------------- Backward ----------------
         let gr_ = &mut self.grads;
@@ -607,7 +612,8 @@ mod tests {
         let data = toy_batch(dims, b, t, 99);
         let hyper = Hyper { aux_weight: 0.0, ..Default::default() };
         let mut gpu = GpuCortex::new(&c, b, b, t, hyper, false)?;
-        let batch = Batch { in_byte: &data.0, target: &data.1, flags: &data.2, feat: &data.3, logp: &data.4 };
+        let ones = vec![1.0f32; b * t];
+        let batch = Batch { in_byte: &data.0, target: &data.1, flags: &data.2, feat: &data.3, logp: &data.4, weight: &ones };
         gpu.forward_backward(0, &batch)?;
         let stats = gpu.take_stats()?;
         let grad = gpu.gradient()?;

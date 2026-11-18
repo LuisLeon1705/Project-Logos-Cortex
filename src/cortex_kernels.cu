@@ -228,7 +228,7 @@ extern "C" __global__ void q_scan_bwd(const float* DQ, const float* QC, const in
 // Overwrites LOG with dLoss/dLOG and GR with dLoss/dGR (both already divided by the number
 // of valid rows through inv_count). acc[0..4] += main CE (nats), aux CE, correct, rows.
 extern "C" __global__ void loss_fwd_bwd(float* LOG, float* GR, const float* logp, const int* tgt, const int* flags,
-                                        int K, float inv_count, float aux_w, double* acc) {
+                                        const float* wt, int K, float inv_count, float aux_w, double* acc) {
     __shared__ float sh[32];
     __shared__ float gk[32];
     __shared__ float sgk[32];
@@ -254,8 +254,10 @@ extern "C" __global__ void loss_fwd_bwd(float* LOG, float* GR, const float* logp
     float sl = block_sum(el, sh);
     int y = tgt[n];
     float onehot = (b == y) ? 1.0f : 0.0f;
-    float dz = valid ? (ez / sz - onehot) * inv_count : 0.0f;
-    float dl = dz + (valid ? aux_w * (el / sl - onehot) * inv_count : 0.0f);
+    // Per-row loss weight (inv_count = 1 / sum of the weights of the valid rows).
+    float w = wt[n] * inv_count;
+    float dz = valid ? (ez / sz - onehot) * w : 0.0f;
+    float dl = dz + (valid ? aux_w * (el / sl - onehot) * w : 0.0f);
     LOG[(long)n * 256 + b] = dl;
     for (int k = 0; k < K; k++) {
         float s = block_sum(dz * lp[k * 256 + b], sh);

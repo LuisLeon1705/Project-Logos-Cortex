@@ -77,7 +77,10 @@ OPCIONES
                             AdamW), --ventana N (64 pasos de BPTT), --lr x (0.002), --aux x (peso
                             de la pérdida de la cabeza propia, 0), --abandono x (0.15: oculta las
                             tablas de 24/48 B), --sin-tf32 (GEMM en FP32), --q-capas N
-                            (capas que reciben el vector de la pregunta, 1)
+                            (capas que reciben el vector de la pregunta, 1),
+                            --peso-respuesta x y --tramo-respuesta N (peso de la pérdida
+                            en los primeros N bytes de cada respuesta: 1 y 64), --peso-pregunta
+                            y (peso de los bytes de la pregunta, 1)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
@@ -123,6 +126,9 @@ struct Cli {
     abandono: Option<f32>,
     sin_tf32: bool,
     q_capas: Option<usize>,
+    peso_respuesta: Option<f32>,
+    tramo_respuesta: Option<usize>,
+    peso_pregunta: Option<f32>,
     detalles: bool,
     cerebro: Option<PathBuf>,
     datasets: Option<PathBuf>,
@@ -181,6 +187,9 @@ fn parse_cli() -> Result<Cli> {
             "--aux" => cli.aux = Some(value(&mut i, a)?.parse().context("--aux")?),
             "--abandono" => cli.abandono = Some(value(&mut i, a)?.parse().context("--abandono")?),
             "--sin-tf32" => cli.sin_tf32 = true,
+            "--peso-respuesta" => cli.peso_respuesta = Some(value(&mut i, a)?.parse().context("--peso-respuesta")?),
+            "--tramo-respuesta" => cli.tramo_respuesta = Some(value(&mut i, a)?.parse().context("--tramo-respuesta")?),
+            "--peso-pregunta" => cli.peso_pregunta = Some(value(&mut i, a)?.parse().context("--peso-pregunta")?),
             "--q-capas" => cli.q_capas = Some(value(&mut i, a)?.parse().context("--q-capas")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
@@ -406,6 +415,15 @@ fn train_cortex(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: Tr
     o.tf32 = !cli.sin_tf32;
     if let Some(v) = cli.q_capas {
         o.q_layers = v;
+    }
+    if let Some(v) = cli.peso_respuesta {
+        o.answer_weight = v;
+    }
+    if let Some(v) = cli.tramo_respuesta {
+        o.answer_span = v;
+    }
+    if let Some(v) = cli.peso_pregunta {
+        o.prompt_weight = v;
     }
     t.train_cortex(sources, limits, stop, o)
 }
