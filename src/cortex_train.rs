@@ -214,6 +214,8 @@ impl LogosTrainer {
         let mut handed_out: u64 = 0;
         let mut next_telemetry = self.config.telemetry_interval as u64;
         let mut cursor = MixCursor::new(sources);
+        // Session budget of each dataset (as the pacing sees it), for the mix telemetry.
+        let budgets: Vec<Option<u64>> = sources.iter().map(|w| w.source.remaining_training_bytes()).collect();
         let (mut t_gpu, mut t_cpu, mut t_merge) = (0.0f64, 0.0f64, 0.0f64);
         let mut window_idx: u64 = 0;
         let mut data_left = true;
@@ -338,6 +340,21 @@ impl LogosTrainer {
                     st.aux_bpb,
                     100.0 * st.accuracy,
                     gpu.step_count
+                );
+                // Share of its session budget each dataset has given (they should all follow
+                // the session's progress).
+                let mix: Vec<String> = sources
+                    .iter()
+                    .zip(budgets.iter())
+                    .filter_map(|(ws, b)| {
+                        let total = (*b)?;
+                        (total > 0).then(|| format!("{} {:.0}%", ws.source.name, 100.0 * ws.source.session_bytes as f64 / total as f64))
+                    })
+                    .collect();
+                println!(
+                    "  └─ mezcla (parte de su presupuesto ya leída; sesión al {:.0}%): {}",
+                    100.0 * limits.progress(session_bytes, start.elapsed()),
+                    mix.join(" | ")
                 );
             }
             if last_save.elapsed() >= self.config.checkpoint_every {

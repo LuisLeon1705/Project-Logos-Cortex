@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub const HOLDOUT_EVERY: u64 = 50;
 
 /// Longitud máxima (bytes) de la pregunta de una muestra conversacional.
-const MAX_PROMPT_BYTES: usize = 1000;
+const MAX_PROMPT_BYTES: usize = 2000;
 /// Longitud máxima (bytes) de la respuesta de una muestra conversacional.
 const MAX_ANSWER_BYTES: usize = 4000;
 /// Longitud máxima (bytes) de una muestra de texto plano.
@@ -467,6 +467,18 @@ impl SampleSource {
         };
         let pass_bytes = match &kind {
             SourceKind::Memory(v) => v.iter().map(|x| x.len() as u64).sum(),
+            // JSONL of instructions: the file carries keys and metadata the samples do not
+            // (Magicoder: `seed`, `openai_fingerprint`...), so its size overstates the bytes it
+            // gives, and the dataset would run out before its share of the session. Count them.
+            SourceKind::Stream(_) if formato == Formato::InstruccionesJsonl => {
+                let f = File::open(path).with_context(|| format!("No se pudo abrir {:?}", path))?;
+                let mut reader = BufReader::with_capacity(1 << 20, f);
+                let mut total = 0u64;
+                while let Some(s) = read_stream_sample(&mut reader, formato)? {
+                    total += s.len() as u64;
+                }
+                total
+            }
             SourceKind::Stream(_) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
         };
         Ok(Self {
