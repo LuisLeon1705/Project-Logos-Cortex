@@ -242,3 +242,23 @@ Con GRU L = 3 en TF32, 235 MB serían ~16–24 min, frente a 33.8 de V6.
 - **El cierre cae del 73–98 % al 34 %**: dos de cada tres respuestas llegan al límite de 400 bytes. Pasó lo mismo en V6 de 20 a 235 MB (50–56 % → 41 %). Las respuestas a las preguntas de código salen en prosa inglesa, no en Rust: TinyStories domina la mezcla.
 - Siguen sin responder a la pregunta: «¿Cuántos minutos hay en 24 horas?» → «La fuerza de 24 horas es el tiempo que tenemos…».
 
+### Por qué cae el cierre a 235 MB: la mezcla de datos
+
+`evaluar` mide ahora tres cosas más: si el byte de fin es el más probable justo al final de cada respuesta real (con el texto real delante), la longitud de las respuestas reales (mediana 204 bytes, media 374; el 33 % pasa de 400) y el cierre por dataset. `--largo` cambia el límite de generación.
+
+| Cerebro | Chat en la mezcla | Fin = byte más probable | p(fin) | Cierre (400 / 1 200) | Longitud generada (400 / 1 200) | BPB total / resp. |
+|---|---:|---:|---:|---|---|---|
+| 20 MB | ~64 % | 79 % | 0.65 | 73 % / 93 % | 246 / 325 B | 1.338 / 1.549 |
+| **140 MB** | **~64 %** | **85 %** | **0.69** | **97 %** / — | 169 B / — | 1.144 / **1.369** |
+| 235 MB | ~38 % | 47 % | 0.47 | 34 % / 86 % | 340 / 584 B | 1.122 / 1.365 |
+
+- Los datasets de chat y de código dan una sola vuelta (89 MB y 0.4 MB). Con `--bytes 235000000`, TinyStories-train rellena el resto:
+  - el chat baja del 64 % al 38 % de la mezcla;
+  - el código, del 1.8 % al 0.15 %.
+- Con 140 MB el chat vuelve al 64 %, con 7 veces más datos de chat que con 20 MB:
+  - el byte de fin vuelve a ser el más probable (85 %) y el 97 % de las respuestas termina sola;
+  - las respuestas a preguntas de código vuelven a terminar;
+  - el BPB en respuestas es el mismo que a 235 MB (1.369 frente a 1.365) y los datasets de chat mejoran un poco (alpaca-es 0.927 frente a 0.954, oasst1 1.198 frente a 1.215).
+- Lo que se pierde con 140 MB es TinyStories (0.889–0.940 frente a 0.819–0.864), por eso el BPB total sube 0.022.
+- **Conclusión:** la caída del cierre no es por tener más datos sino por la proporción: el modelo aprende a terminar como terminan los cuentos. A 140 MB las respuestas salen cortas (169 B, frente a una media real de 374) y el F1 baja a 0.051, aunque el F1 varía mucho entre semillas.
+
