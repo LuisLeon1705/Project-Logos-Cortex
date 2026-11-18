@@ -79,6 +79,12 @@ OPCIONES
                             --releer N (al empezar palabra, completa la palabra por las N
                             mejores ramas si están reñidas y elige la más probable),
                             --inhibir x (resta x a ramas que repiten una palabra ya escrita)
+                            --plausibilidad x (la guía solo actúa sobre bytes con al menos x veces
+                              la probabilidad del mejor; por defecto 0.05, 0 = sin restricción)
+                            --reserva-limites P,R (evaluar/diagnosticar: muestras reservadas que tenía un
+                              cerebro entrenado con preguntas de P bytes y respuestas de R; antes de la
+                              Fase 2, 600,2000) | --reserva-comun P,R (reservadas con ambos límites)
+                              | --reserva-filtro P,R (las reservadas actuales que caben en P,R)
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
   --cortex                  Entrena el Córtex Latente en la GPU (binario con la feature gpu) junto
@@ -130,6 +136,8 @@ struct Cli {
     guia_corta: bool,
     releer: Option<usize>,
     inhibir: Option<f32>,
+    plausibilidad: Option<f32>,
+    reserva: Option<datasets::Reserva>,
     cortex: bool,
     flujos: Option<usize>,
     micro: Option<usize>,
@@ -207,6 +215,10 @@ fn parse_cli() -> Result<Cli> {
             "--guia-corta" | "--guía-corta" => cli.guia_corta = true,
             "--releer" => cli.releer = Some(value(&mut i, a)?.parse().context("--releer")?),
             "--inhibir" => cli.inhibir = Some(value(&mut i, a)?.parse().context("--inhibir")?),
+            "--plausibilidad" => cli.plausibilidad = Some(value(&mut i, a)?.parse().context("--plausibilidad")?),
+            "--reserva-limites" => cli.reserva = Some(datasets::Reserva::Limites(0, 0).with(&value(&mut i, a)?)?),
+            "--reserva-filtro" => cli.reserva = Some(datasets::Reserva::Filtro(0, 0).with(&value(&mut i, a)?)?),
+            "--reserva-comun" | "--reserva-común" => cli.reserva = Some(datasets::Reserva::Comun(0, 0).with(&value(&mut i, a)?)?),
             "--guia" | "--guía" => cli.guia = Some(value(&mut i, a)?.parse().context("--guia")?),
             "--largo" | "--max-bytes" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
@@ -326,7 +338,11 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
         tail: !cli.guia_corta,
         rerank: cli.releer.unwrap_or(0),
         inhibit: cli.inhibir.unwrap_or(0.0),
+        // Restricción de plausibilidad de la guía (Li et al.): solo se guían los bytes con al menos el 5 %
+        // de la probabilidad del mejor (sin ella, cx760 con --guia 2 escribía bytes de árabe).
+        plaus: cli.plausibilidad.unwrap_or(trainer::GUIDE_PLAUSIBILITY),
     };
+    trainer.reserva = cli.reserva.unwrap_or_default();
     trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
     for name in &cli.apagar {
         let i = memory::COMPONENT_NAMES

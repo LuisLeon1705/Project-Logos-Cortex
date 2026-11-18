@@ -168,3 +168,11 @@ cargo test --release           # 12 tests (tablas dispersas, admisión, fusión,
 ```
 
 Cada cambio al modelo se mide con `evaluar` antes y después (ver [AGENTS.md](../AGENTS.md)).
+
+### Guía y reservas (Fase 3)
+
+- `--plausibilidad x`: la guía (`--guia`) solo actúa sobre los bytes con al menos `x` veces la probabilidad del mejor. Por defecto 0.05; 0 la quita.
+- `--reserva-limites P,R` (`evaluar`, `diagnosticar`): mide con las muestras reservadas que tenía un cerebro entrenado con preguntas de hasta P bytes y respuestas de hasta R. Para los cerebros anteriores a la Fase 2, `600,2000`.
+- `--reserva-filtro P,R`: la reserva actual, solo con las muestras que caben en P,R; sirve para comparar un cerebro nuevo con uno medido con `--reserva-limites P,R`.
+- `--reserva-comun P,R`: solo las muestras reservadas con los dos límites (suele haber muy pocas).
+

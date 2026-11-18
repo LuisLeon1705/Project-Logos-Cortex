@@ -13,11 +13,15 @@ El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada
 - **Guía por contraste al decodificar** (`diagnosticar`, sección 4; 140 MB): `(1+α)·logits(con pregunta) − α·logits(sin pregunta)`. Con α = 1 en todos los bytes, F1 0.051 → 0.077, pero rompe palabras; solo al empezar palabra, F1 0.061 con las palabras enteras (idioma 99 %). Pega las respuestas al tema, pero no las hace correctas. **Integrada como `--guia α`** con decaimiento en los 3 primeros bytes de cada palabra: α = 2 da F1 0.072, idioma 97 % y cierre 91 %. Es el valor por defecto en `chat` y `preguntar`; en `evaluar`, 0 salvo que se pida. Con la **cola larga** (1, .6, .35, .2 y .1 hasta acabar la palabra; por defecto): F1 0.090, cierre 97 %, idioma 97 %, y «¿Cuántos minutos hay en 24 horas?» → «Hay 1440 minutos en 24 horas.». La relectura de palabra (`--releer`) y la inhibición de retorno (`--inhibir`) suben el F1 hasta 0.109 pero bajan el idioma al 81–88 %: opciones, apagadas.
 - **Fase 2 (datos y tablas):**
   - lector `instrucciones_jsonl` y `max_mb` por dataset;
-  - preguntas de hasta 1 000 bytes y respuestas de hasta 4 000;
-  - cinco datasets nuevos (evol-instruct-es, sharegpt-es, dolly-en, slimorca-en con 250 MB y magicoder-oss) y TinyStories-train con 60 MB: unos 783 MB por sesión, el 90 % de diálogo (`logos estado --detalles`);
+  - preguntas de hasta 2 000 bytes y respuestas de hasta 4 000;
+  - cinco datasets nuevos (evol-instruct-es, sharegpt-es, dolly-en, slimorca-en con 250 MB y magicoder-oss) y TinyStories-train con 60 MB: 760 MB de texto por sesión, el 89 % de diálogo (`logos estado --detalles`);
   - tablas de 11.2 GiB.
-
-  Falta la Fase 3: entrenar y comparar con el cerebro de 140 MB.
+- **Fase 3 (`checkpoints/cx760.bin`, 760 MB, 77 min):**
+  - La mezcla siguió a la sesión hasta el final y las tablas quedaron llenas.
+  - **Cuidado con las reservas:** la reserva es 1 de cada 50 muestras *que pasan el filtro de longitud*, así que cambiar los límites desplaza la reserva de los cerebros anteriores (el de 140 MB daba 0.27 BPB en oasst1: memoria). Para comparar, `--reserva-limites 600,2000` (cerebros anteriores a la Fase 2) frente a `--reserva-filtro 600,2000`.
+  - Con eso, en alpaca-es, alpaca-gpt4-es y oasst1 los dos cerebros empatan (±0.02), TinyStories empeora +0.04 y la generación en español es algo peor (F1 0.066 frente a 0.077). Los 760 MB ganan en los dominios nuevos (inglés y código, de ~2.0 a ~1.0 BPB).
+  - **Guía:** se añadió la restricción de plausibilidad (`--plausibilidad`, 0.05 por defecto), que quita los bytes rotos de α alto. Aun así la guía empeora cx760 (F1 0.072 → 0.054 con α = 2) y mejora el de 140 MB (0.077 → 0.088).
+  - El cerebro por defecto para el chat en español sigue siendo el de 140 MB.
 - **Medidas contra copiar a las tablas:** el abandono de las tablas de 24/48 B (15 %, por defecto) es neutro a 20 MB. La pérdida auxiliar sobre la cabeza propia empeora (0.2: 1.354 / 1.601), así que queda en 0.
 - Las secciones 2 a 6 describen la base heredada de V6; las tablas, el léxico y el puente siguen igual.
 

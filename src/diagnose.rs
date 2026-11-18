@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 
 use crate::cortex::{Cortex, CortexState, K_TABLES, TABLE_NAMES};
-use crate::datasets::is_holdout;
+use crate::datasets::HoldoutScan;
 use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use crate::trainer::{EndRule, GenAcc, LogosTrainer, StopReason, WeightedSource, ends_with_protocol_marker, generate_answer_rule, nll_at, read_input_into};
 
@@ -107,11 +107,16 @@ impl LogosTrainer {
         for ws in sources.iter_mut() {
             let (mut c, mut r) = (0usize, Vec::new());
             let mut scanned = 0u64;
-            let scan_limit = (2 * samples_per_source as u64 + 2) * crate::datasets::HOLDOUT_EVERY * 2;
+            let mut scan = HoldoutScan::new(self.reserva);
+            let scan_limit = scan.scan_limit(samples_per_source);
             while r.len() < samples_per_source && scanned < scan_limit {
                 let (ord, sample) = ws.source.next_sample()?;
                 scanned += 1;
-                if !is_holdout(ord) {
+                if ord == 0 && scanned > 1 && !scan.is_current() {
+                    break; // a whole pass (the usual split keeps its old behaviour: small
+                           // datasets repeat their held-out samples, as in every earlier figure)
+                }
+                if !scan.held(ord, &sample) {
                     continue;
                 }
                 if c <= r.len() {
@@ -456,10 +461,7 @@ fn generate_guided(
         let prev = hc[HISTORY_LEN - 1];
         let at_word_start = !(prev.is_ascii_alphanumeric() || prev >= 0x80);
         let a = if word_start && !at_word_start { 0.0 } else { alpha };
-        let mut pot = [0.0f32; BYTE_VOCAB];
-        for b in 0..BYTE_VOCAB {
-            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
-        }
+        let pot = crate::trainer::contrast(&lc, &lu, a, crate::trainer::GUIDE_PLAUSIBILITY);
         let bucket = crate::context_tables::context_key(&hc, 0x0C00_0000_0000_000C) as usize;
         let max_p = pot.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
         let mean_p = pot.iter().sum::<f32>() / BYTE_VOCAB as f32;

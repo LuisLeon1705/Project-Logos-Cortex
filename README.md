@@ -47,10 +47,10 @@ Se configuran en [`datasets.json`](datasets.json) (`max_vueltas`, `max_mb` y `pe
 | Chat en español | alpaca-es, alpaca-gpt4-es, evol-instruct-es, sharegpt-es | 192 |
 | Chat multilingüe | oasst1 | 46 |
 | Chat en inglés | slimorca-en (tope de 250 de 986), dolly-en | 263 |
-| Código | magicoder-oss (varios lenguajes), humaneval-rust, rust-explicado | 199 |
+| Código | magicoder-oss (varios lenguajes), humaneval-rust, rust-explicado | 157 |
 | Cuentos | tinystories-train (tope de 60), tinystories-valid | 82 |
 
-En total unos 783 MB, el 90 % de diálogo `P:/R:`. Las muestras de conversación admiten preguntas de hasta 1 000 bytes y respuestas de hasta 4 000.
+En total 760 MB de texto, el 89 % de diálogo `P:/R:`. Las muestras de conversación admiten preguntas de hasta 2 000 bytes y respuestas de hasta 4 000. El cerebro de 760 MB (`cx760.bin`, Fase 3) no supera al de 140 MB en el chat en español; ver `docs/DISENO_CORTEX.md`.
 
 ## Código
 

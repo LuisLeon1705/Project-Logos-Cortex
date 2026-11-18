@@ -360,19 +360,52 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
 - La **cola larga** mejora todo y es el valor por defecto con la guía (`--guia-corta` vuelve a la anterior).
 - La relectura y la inhibición dan el F1 más alto (0.109), pero el idioma correcto baja al 81–88 %. Quedan como opciones, apagadas.
 
-### Fase 2: más diálogo y tablas de 11.2 GiB (preparado, sin entrenar)
+### Fase 2: más diálogo y tablas de 11.2 GiB
 
 - **Lector `instrucciones_jsonl`:** registros línea a línea en ShareGPT (`conversations`), `instruction/input/output`, `instruction/context/response` (Dolly) o `problem/solution` (Magicoder).
 - **`max_mb` por dataset:** bytes de entrenamiento máximos por sesión.
-- **Límites de muestra:** las preguntas suben de 600 a 1 000 bytes y las respuestas de 2 000 a 4 000. `evol-instruct-es` pasa de 35 a 105 MB útiles y `sharegpt-es` de 13 a 24. Esto cambia algunas muestras reservadas de los datasets antiguos: para comparar cerebros hay que evaluarlos con el mismo código.
+- **Límites de muestra:** las preguntas suben de 600 a 2 000 bytes y las respuestas de 2 000 a 4 000 (Magicoder pasa de 40 a 157 MB útiles). Esto **cambia las muestras reservadas** de los datasets antiguos (ver la Fase 3).
 - **Datasets nuevos:** evol-instruct-es, sharegpt-es, dolly-en, slimorca-en (tope de 250 MB) y magicoder-oss. TinyStories-train lleva un tope de 60 MB.
-- **Mezcla resultante** (`logos estado --detalles`), unos 783 MB:
-  - español: 192 MB;
-  - oasst1: 46 MB;
-  - inglés: 263 MB;
-  - código: 199 MB;
+- **Mezcla resultante** (`logos estado --detalles`), 760 MB de texto (los JSONL de instrucciones cuentan su texto real al abrirse, no el tamaño del archivo):
+  - español: 215 MB (alpaca-es 20.8, alpaca-gpt4-es 42.6, evol-instruct-es 125.7, sharegpt-es 25.5);
+  - oasst1: 47 MB;
+  - inglés: 259 MB (slimorca-en 250, dolly-en 8.8);
+  - código: 157 MB (magicoder-oss);
   - cuentos: 82 MB.
 
-  El 90 % es diálogo (antes, a 235 MB, el 38 %). Para slimorca-en y magicoder-oss la cifra es el tamaño del archivo JSONL: el texto útil es algo menor.
+  El 89 % es diálogo (antes, a 235 MB, el 38 %).
 - **Tablas:** `SPARSE_BUDGET_MIB` = [128, 512, 2048, 1536, 1536, 2048] y `WORD_BUDGET_MIB` = [1536, 2048]. Respecto a antes: puente +1 GiB, palP +1, 12 B +0.5 y pal2 +0.5. En total 11.2 GiB; el cerebro ocupará unos 12 GB en disco. Los cerebros anteriores se cargan con sus tamaños.
+
+### Fase 3: 760 MB con tablas de 11.2 GiB (`cx760.bin`)
+
+- **Entrenamiento:** `logos entrenar --cortex --desde-cero --bytes 760000000 --semilla 1 --guardar-cada 30`: 759.3 MB en 76.6 min (165 000 B/s), 92 853 pasos de AdamW; cerebro de 11.8 GB.
+- **Mezcla uniforme hasta el final:** la telemetría imprime cada 50 MB qué parte de su presupuesto lleva cada dataset. Todos siguieron a la sesión: al 79 / 92 / 99 % de la sesión iban al 80 / 93 / 100 %; slimorca-en, 3 puntos por detrás. Los dos datasets de Rust son diminutos y no cuentan.
+- **Tablas llenas:** 24 B y 48 B al 100 %, puente 99.3 %, pal2 y palP 99.9 %, 12 B 93 %.
+- **Reservas desplazadas:** la reserva es 1 de cada 50 muestras *que pasan el filtro de longitud*. Al subir los límites, la numeración cambia y el cerebro de 140 MB se evaluaba sobre muestras que había entrenado (oasst1 0.266 BPB, «Hay 67.62804511 onzas en dos litros.»). `evaluar` y `diagnosticar` aceptan ahora:
+  - `--reserva-limites P,R`: la reserva que tenía un cerebro entrenado con esos límites (antes de la Fase 2, `600,2000`);
+  - `--reserva-filtro P,R`: la reserva actual, solo con las muestras que caben en esos límites (misma población);
+  - `--reserva-comun P,R`: reservada con los dos límites a la vez. Es casi vacía (8, 5 y 8 muestras en alpaca-es, alpaca-gpt4-es y oasst1), así que no sirve.
+- **Comparación limpia** en los datasets comunes, cada cerebro con su reserva (`--reserva-limites 600,2000` y `--reserva-filtro 600,2000`; muestras distintas, 30 por dataset, ±0.03 BPB de ruido por dataset):
+
+| BPB | 140 MB / 8.2 GiB | 760 MB / 11.2 GiB |
+|---|---:|---:|
+| alpaca-es | 0.926 | 0.945 |
+| alpaca-gpt4-es | 0.975 | 0.972 |
+| oasst1 | 1.199 | 1.178 |
+| tinystories-valid / train | 0.940 / 0.889 | 0.976 / 0.933 |
+| total / respuestas | 0.997 / 1.174 | 1.017 / 1.118 |
+| voraz: cierre, idioma, F1 | 93 %, 100 %, 0.077 | 88 %, 92 %, 0.066 |
+| `--guia 2`: cierre, idioma, F1 | 95 %, 95 %, 0.088 | 79 %, 87 %, 0.057 |
+
+  En el chat en español empatan: con las tablas llenas, 5 veces más datos no mejoran estos datasets, y TinyStories empeora un poco (pesa menos en la mezcla). Lo que dan los 760 MB son los dominios nuevos, que el de 140 MB nunca vio: slimorca-en 2.00 → 1.00 BPB, magicoder-oss 2.01 → 1.05, dolly-en 2.01 → 1.53, sharegpt-es 1.64 → 1.19, evol-instruct-es 1.21 → 1.02.
+- **cx760 en todos los datasets** (reserva actual, 300 preguntas): 1.120 / 1.181 BPB; voraz: cierre 78 %, idioma 92 %, F1 0.072 (magicoder solo termina el 13 %: su código pasa de 400 bytes). Quitar el vector de pregunta cuesta +0.084 en respuestas (140 MB: +0.039).
+- **Restricción de plausibilidad de la guía** (Li et al., *Contrastive Decoding*; `--plausibilidad`, por defecto 0.05): la guía solo se aplica a los bytes con al menos el 5 % de la probabilidad del mejor; los demás quedan por debajo de todos ellos, en su orden. Sin ella, en cx760 un byte raro de la cola (inicio UTF-8 de árabe o urdu) ganaba por el cociente entre dos probabilidades minúsculas («Yשییی…»). En el diagnóstico de cx760:
+
+| α | idioma sin → con restricción | F1 sin → con |
+|---|---:|---:|
+| 2 | 74 % → 81 % | 0.054 → 0.055 |
+| 4 | 55 % → 78 % | 0.024 → 0.045 |
+
+  Ya no hay bytes rotos, pero **la guía sigue sin ayudar a cx760**: con la cola larga, F1 0.072 → 0.054 (α = 2) y 0.071 (α = 1), cierre 78 → 68–69 %; quedan bucles ASCII (comillas simples repetidas) y mezcla de idiomas en oasst1. En el cerebro de 140 MB la guía con restricción sí mejora (0.077 → 0.088). Con el α = 0 del diagnóstico cambia un poco la penalización antibucle (la cola se recoloca): 0.072 → 0.074.
+- **Conclusión:** el cerebro por defecto para conversar en español sigue siendo el de 140 MB (`logos_brain.bin`, con `--guia 2`). `cx760.bin` sirve para inglés y código, mejor con `--guia 0`.
 

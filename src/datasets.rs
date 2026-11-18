@@ -34,6 +34,87 @@ pub fn is_holdout(ordinal: u64) -> bool {
     ordinal % HOLDOUT_EVERY == HOLDOUT_EVERY - 1
 }
 
+/// Which held-out samples `evaluar` and `diagnosticar` use. The ordinal counts only the samples
+/// that pass the length limits, so a brain trained with other limits had another split.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reserva {
+    /// The split of the current limits.
+    #[default]
+    Actual,
+    /// The split a brain trained with these limits (question, answer bytes) had.
+    Limites(usize, usize),
+    /// Held out both with the current limits and with these ones: clean for both brains.
+    Comun(usize, usize),
+    /// The current split, keeping only the samples that fit in these limits (the same
+    /// population as `Limites` with these limits, for a brain trained with the current ones).
+    Filtro(usize, usize),
+}
+
+impl Reserva {
+    /// Same variant with the limits parsed from `P,R`.
+    pub fn with(self, spec: &str) -> Result<Self> {
+        let (p, a) = spec.split_once(',').with_context(|| format!("se esperaba P,R (bytes de pregunta y de respuesta): {}", spec))?;
+        let (p, a): (usize, usize) = (p.trim().parse()?, a.trim().parse()?);
+        Ok(match self {
+            Reserva::Comun(..) => Reserva::Comun(p, a),
+            Reserva::Filtro(..) => Reserva::Filtro(p, a),
+            _ => Reserva::Limites(p, a),
+        })
+    }
+}
+
+/// `true` if a conversational sample fits in `max_prompt` / `max_answer` bytes (plain text always).
+pub fn within_limits(sample: &str, max_prompt: usize, max_answer: usize) -> bool {
+    let Some(rest) = sample.strip_prefix("P: ") else { return true };
+    let Some(i) = rest.find(" R: ") else { return true };
+    let answer = rest[i + 4..].trim_end_matches(char::from(END_OF_SAMPLE));
+    i <= max_prompt && answer.len() <= max_answer
+}
+
+/// Decides, sample by sample in file order, whether a sample is held out under a [`Reserva`].
+pub struct HoldoutScan {
+    reserva: Reserva,
+    alt_ordinal: u64,
+}
+
+impl HoldoutScan {
+    pub fn new(reserva: Reserva) -> Self {
+        Self { reserva, alt_ordinal: 0 }
+    }
+
+    /// `ord` is the sample's ordinal with the current limits (from `next_sample`).
+    pub fn held(&mut self, ord: u64, sample: &str) -> bool {
+        if ord == 0 {
+            self.alt_ordinal = 0;
+        }
+        let (p, a, both) = match self.reserva {
+            Reserva::Actual => return is_holdout(ord),
+            Reserva::Limites(p, a) => (p, a, false),
+            Reserva::Comun(p, a) => (p, a, true),
+            Reserva::Filtro(p, a) => return is_holdout(ord) && within_limits(sample, p, a),
+        };
+        if !within_limits(sample, p, a) {
+            return false;
+        }
+        let alt = self.alt_ordinal;
+        self.alt_ordinal += 1;
+        is_holdout(alt) && (!both || is_holdout(ord))
+    }
+
+    /// Samples to scan for `wanted` held-out ones: the usual margin, or a whole pass when
+    /// the split is not the current one (a common one is much sparser).
+    pub fn scan_limit(&self, wanted: usize) -> u64 {
+        match self.reserva {
+            Reserva::Actual => (2 * wanted as u64 + 2) * HOLDOUT_EVERY * 2,
+            _ => 50_000_000,
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.reserva == Reserva::Actual
+    }
+}
+
 /// Formato de un archivo de dataset.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -658,6 +739,28 @@ mod tests {
     fn duplicates_are_removed_in_order() {
         let v = vec!["a".to_string(), "b".to_string(), "a".to_string(), "c".to_string()];
         assert_eq!(dedup_samples(v), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn common_holdout_follows_both_orders() {
+        assert!(within_limits("P: abc R: de\u{3}", 3, 2));
+        assert!(!within_limits("P: abcd R: de\u{3}", 3, 2));
+        assert!(!within_limits("P: abc R: def\u{3}", 3, 2));
+        assert!(within_limits("texto libre\u{3}", 1, 1));
+        // Every 10th sample is too long for the old limits: the old ordinal falls behind.
+        let samples: Vec<String> = (0..5000).map(|i| if i % 10 == 3 { format!("P: {} R: x\u{3}", "q".repeat(50)) } else { "P: q R: x\u{3}".to_string() }).collect();
+        let (mut cur, mut old, mut both) = (HoldoutScan::new(Reserva::Actual), HoldoutScan::new(Reserva::Limites(10, 10)), HoldoutScan::new(Reserva::Comun(10, 10)));
+        let (mut nc, mut no, mut nb) = (0, 0, 0);
+        for (i, s) in samples.iter().enumerate() {
+            let (c, o, b) = (cur.held(i as u64, s), old.held(i as u64, s), both.held(i as u64, s));
+            assert_eq!(b, c && o);
+            nc += c as usize;
+            no += o as usize;
+            nb += b as usize;
+        }
+        assert_eq!(nc, 100);
+        assert_eq!(no, 90);
+        assert!(nb < no);
     }
 
     #[test]

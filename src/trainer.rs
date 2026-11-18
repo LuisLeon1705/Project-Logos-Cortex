@@ -7,7 +7,7 @@
 //! answers, templates, or intent classifiers anywhere in this module.
 
 use crate::context_tables::{ContextTables, TableLog};
-use crate::datasets::{SampleSource, is_holdout};
+use crate::datasets::{HoldoutScan, Reserva, SampleSource};
 use crate::cortex::{Cortex, CortexState};
 use crate::memory::{BYTE_VOCAB, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use anyhow::Result;
@@ -108,6 +108,8 @@ pub struct LogosTrainer {
     pub cortex: Option<crate::cortex::Cortex>,
     /// Recurrent state of the cortex during chat and generation.
     pub cortex_state: Option<CortexState>,
+    /// Held-out split used by `evaluar` and `diagnosticar` (`--reserva-limites`, `--reserva-comun`).
+    pub reserva: Reserva,
     /// Contrastive guidance and word reranking when answering (`--guia`, `--guia-cola`,
     /// `--releer`, `--inhibir`; alpha 0 = off).
     pub guide_opts: GuideOptions,
@@ -145,6 +147,7 @@ impl LogosTrainer {
             cortex: None,
             cortex_state: None,
             guide_opts: GuideOptions::default(),
+            reserva: Reserva::default(),
         }
     }
 
@@ -614,11 +617,16 @@ impl LogosTrainer {
         for ws in sources.iter_mut() {
             let (mut c, mut r) = (Vec::new(), Vec::new());
             let mut scanned = 0u64;
-            let scan_limit = (2 * samples_per_source as u64 + 2) * crate::datasets::HOLDOUT_EVERY * 2;
+            let mut scan = HoldoutScan::new(self.reserva);
+            let scan_limit = scan.scan_limit(samples_per_source);
             while r.len() < samples_per_source && scanned < scan_limit {
                 let (ord, sample) = ws.source.next_sample()?;
                 scanned += 1;
-                if !is_holdout(ord) {
+                if ord == 0 && scanned > 1 && !scan.is_current() {
+                    break; // a whole pass (the usual split keeps its old behaviour: small
+                           // datasets repeat their held-out samples, as in every earlier figure)
+                }
+                if !scan.held(ord, &sample) {
                     continue;
                 }
                 if c.len() <= r.len() {
@@ -626,6 +634,9 @@ impl LogosTrainer {
                 } else {
                     r.push(sample);
                 }
+            }
+            if !scan.is_current() {
+                println!("  [{:?}] {}: {} muestras para calibrar y {} para medir ({} leídas)", self.reserva, ws.source.name, c.len(), r.len(), scanned);
             }
             calib.push(c);
             report.push(r);
@@ -819,7 +830,7 @@ impl LogosTrainer {
         for &factor in GEN_EVAL_FACTORS.iter() {
             let label = if factor == 0.0 && self.guide_opts.alpha > 0.0 {
                 let o = self.guide_opts;
-                format!("voraz+guía {}{}{}{}", o.alpha, if o.tail { "" } else { " corta" }, if o.rerank >= 2 { format!(" rel{}", o.rerank) } else { String::new() }, if o.inhibit > 0.0 { format!(" inh{}", o.inhibit) } else { String::new() })
+                format!("voraz+guía {}{}{}{}{}", o.alpha, if o.tail { "" } else { " corta" }, if o.rerank >= 2 { format!(" rel{}", o.rerank) } else { String::new() }, if o.inhibit > 0.0 { format!(" inh{}", o.inhibit) } else { String::new() }, if o.plaus > 0.0 { format!(" pl{}", o.plaus) } else { String::new() })
             } else if factor == 0.0 {
                 "voraz".to_string()
             } else {
@@ -846,7 +857,7 @@ impl LogosTrainer {
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
                         let o = self.guide_opts;
                         let mut uncond = guidance_side(&mem, self.cortex.as_ref(), o.alpha);
-                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit });
+                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit, plaus: o.plaus });
                         let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
                         (b, r)
                     })
@@ -1021,7 +1032,7 @@ impl LogosTrainer {
         let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
         let o = self.guide_opts;
         let mut uncond = guidance_side(&self.memory, self.cortex.as_ref(), o.alpha);
-        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit });
+        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit, plaus: o.plaus });
         let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed, EndRule::default(), guide);
         (b, r)
     }
@@ -1215,6 +1226,8 @@ pub(crate) struct Guide<'a> {
     /// Inhibition of return: score subtracted from a rolled-out word (4+ letters) already
     /// written in this answer.
     pub(crate) inhibit: f32,
+    /// Plausibility threshold of the contrast (see [`contrast`]).
+    pub(crate) plaus: f32,
 }
 
 /// Decoding options of the guidance (`--guia`, `--guia-cola`, `--releer`, `--inhibir`).
@@ -1224,6 +1237,41 @@ pub struct GuideOptions {
     pub tail: bool,
     pub rerank: usize,
     pub inhibit: f32,
+    /// Plausibility threshold (`--plausibilidad`, 0 = off).
+    pub plaus: f32,
+}
+
+/// Default plausibility threshold of the guidance (`--plausibilidad`): only bytes whose
+/// probability with the question is at least this fraction of the best one are steered.
+pub const GUIDE_PLAUSIBILITY: f32 = 0.05;
+
+/// Contrastive combination `(1 + a) * lc - a * lu` with the adaptive plausibility constraint of
+/// contrastive decoding (Li et al. 2023): it is applied only to the bytes whose probability with
+/// the question is at least `plaus` times the best one. The others (the tail: rare UTF-8 lead
+/// bytes, symbols) would otherwise win on a huge ratio between two tiny probabilities; they
+/// keep their order but are placed below every plausible byte. `plaus` 0 = no constraint.
+pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, plaus: f32) -> [f32; BYTE_VOCAB] {
+    let mut pot = [0.0f32; BYTE_VOCAB];
+    if plaus <= 0.0 {
+        for b in 0..BYTE_VOCAB {
+            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+        }
+        return pot;
+    }
+    let thr = lc.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
+    let mut floor = f32::INFINITY;
+    for b in 0..BYTE_VOCAB {
+        if lc[b] >= thr {
+            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+            floor = floor.min(pot[b]);
+        }
+    }
+    for b in 0..BYTE_VOCAB {
+        if lc[b] < thr {
+            pot[b] = floor + (lc[b] - thr);
+        }
+    }
+    pot
 }
 
 #[inline]
@@ -1243,6 +1291,7 @@ fn guided_potentials(
     gh: &[u8; HISTORY_LEN],
     alpha: f32,
     tail: bool,
+    plaus: f32,
     feat: &mut [f32],
     logp: &mut [f32],
 ) -> [f32; BYTE_VOCAB] {
@@ -1251,12 +1300,7 @@ fn guided_potentials(
         return lc;
     }
     let lu = cortex_potentials(c, gmem, gst, gh, feat, logp);
-    let a = alpha * word_decay(h, tail);
-    let mut pot = [0.0f32; BYTE_VOCAB];
-    for b in 0..BYTE_VOCAB {
-        pot[b] = (1.0 + a) * lc[b] - a * lu[b];
-    }
-    pot
+    contrast(&lc, &lu, alpha * word_decay(h, tail), plaus)
 }
 
 /// Greedy rollout of the word that starts with `first` (until the next non-word byte, at most
@@ -1291,7 +1335,7 @@ fn rollout_word(
         h[HISTORY_LEN - 1] = b;
         gh.copy_within(1..HISTORY_LEN, 0);
         gh[HISTORY_LEN - 1] = b;
-        let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.tail, feat, logp);
+        let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.tail, g.plaus, feat, logp);
         let m = pot.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
         let z: f32 = pot.iter().map(|&v| (v - m).exp()).sum();
         let mut next = b' ';
@@ -1410,12 +1454,7 @@ pub(crate) fn generate_answer_rule(
         let potentials = match (guide.as_mut(), cx.as_ref()) {
             (Some(g), Some((c, _))) if g.alpha > 0.0 && mem.in_response_segment => {
                 let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp);
-                let a = g.alpha * word_decay(&probe_history, g.tail);
-                let mut pot = [0.0f32; BYTE_VOCAB];
-                for b in 0..BYTE_VOCAB {
-                    pot[b] = (1.0 + a) * potentials[b] - a * lu[b];
-                }
-                pot
+                contrast(&potentials, &lu, g.alpha * word_decay(&probe_history, g.tail), g.plaus)
             }
             _ => potentials,
         };
