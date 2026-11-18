@@ -80,7 +80,7 @@ OPCIONES
                             (capas que reciben el vector de la pregunta, 1),
                             --peso-respuesta x y --tramo-respuesta N (peso de la pérdida
                             en los primeros N bytes de cada respuesta: 1 y 64), --peso-pregunta
-                            y (peso de los bytes de la pregunta, 1)
+                            y (peso de los bytes de la pregunta, 0.25)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)

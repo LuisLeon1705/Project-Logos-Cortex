@@ -306,6 +306,7 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
   - la pregunta solo empeora +0.005;
   - los primeros 16 bytes de la respuesta mejoran 0.088;
   - el modelo usa más `q` (+0.072 frente a +0.033).
-- Pero el BPB en respuestas queda igual y la dependencia total de la pregunta no sube. Falta confirmarlo con otra semilla antes de adoptarlo.
+- **Confirmado con la semilla 2:** 1.342 / 1.561 → **1.327 / 1.540**; primeros 16 bytes 1.926 → 1.855; dependencia de la pregunta igual (+0.155); cierre 98 % → 89 %, F1 0.056 → 0.059.
+- En las dos semillas mejora el principio de la respuesta (−0.07 a −0.09) y el total no empeora (−0.002 y −0.015), así que **es el valor por defecto desde ahora** (`--peso-pregunta 0.25`). El cerebro de 140 MB se entrenó antes, con peso 1.
 - **Conclusión de los tres puntos:** ni más capas para `q`, ni más gradiente hacia la pregunta, ni reponderar la pérdida aumentan cuánto depende la respuesta de su pregunta (+0.14–0.17 BPB en todos los casos). La pregunta llega sobre todo por las tablas de palabras. Que el Córtex aprenda a sacar de ella el contenido de la respuesta parece pedir más datos de conversación (hoy 89 MB) o más capacidad, no otro camino para la información.
 

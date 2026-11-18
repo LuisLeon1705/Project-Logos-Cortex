@@ -37,7 +37,8 @@ pub struct CortexOptions {
     /// Loss weight of the first `answer_span` bytes of every answer (`--peso-respuesta`).
     pub answer_weight: f32,
     pub answer_span: usize,
-    /// Loss weight of the question bytes (`--peso-pregunta`).
+    /// Loss weight of the question bytes (`--peso-pregunta`). 0.25: the first 16 answer bytes
+    /// improve 0.07-0.09 BPB with two seeds at 20 MB, at no clear cost (DISENO_CORTEX.md).
     pub prompt_weight: f32,
     /// Layers that receive the question vector in a new cortex (see `Dims::q`).
     pub q_layers: usize,
@@ -45,7 +46,7 @@ pub struct CortexOptions {
 
 impl Default for CortexOptions {
     fn default() -> Self {
-        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1, answer_weight: 1.0, answer_span: 64, prompt_weight: 1.0 }
+        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1, answer_weight: 1.0, answer_span: 64, prompt_weight: 0.25 }
     }
 }
 
