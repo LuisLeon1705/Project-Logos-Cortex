@@ -67,9 +67,13 @@ OPCIONES
                             (sin lo de cuántas veces), unica (un solo vector) o fija
                             (pesos iniciales, sin aprender)
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
-  --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar y
-                            evaluar: 400).
-                            La respuesta termina antes si el modelo emite su fin de turno.
+  --largo <N>, --max-bytes <N>
+                            Bytes máximos por respuesta (chat/preguntar: 2000, continuar y
+                            evaluar: 400). Termina antes si el modelo emite su fin de turno.
+  --guia <α>                Con Córtex (chat, preguntar, evaluar): guía por contraste con la
+                            pregunta, (1+a)·logits(con) − a·logits(sin), con a = α, α/2, α/4
+                            en los 3 primeros bytes de cada palabra y 0 después. Por defecto
+                            2 en chat y preguntar, 0 en evaluar; 0 = apagada
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
   --cortex                  Entrena el Córtex Latente en la GPU (binario con la feature gpu) junto
@@ -117,6 +121,7 @@ struct Cli {
     temperatura: Option<f32>,
     apagar: Vec<String>,
     largo: Option<usize>,
+    guia: Option<f32>,
     cortex: bool,
     flujos: Option<usize>,
     micro: Option<usize>,
@@ -191,7 +196,8 @@ fn parse_cli() -> Result<Cli> {
             "--tramo-respuesta" => cli.tramo_respuesta = Some(value(&mut i, a)?.parse().context("--tramo-respuesta")?),
             "--peso-pregunta" => cli.peso_pregunta = Some(value(&mut i, a)?.parse().context("--peso-pregunta")?),
             "--q-capas" => cli.q_capas = Some(value(&mut i, a)?.parse().context("--q-capas")?),
-            "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
+            "--guia" | "--guía" => cli.guia = Some(value(&mut i, a)?.parse().context("--guia")?),
+            "--largo" | "--max-bytes" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
             "--cerebro" => cli.cerebro = Some(PathBuf::from(value(&mut i, a)?)),
             "--datasets" => cli.datasets = Some(PathBuf::from(value(&mut i, a)?)),
@@ -299,6 +305,10 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     }
     let mut trainer = LogosTrainer::new(trainer_config(cli), memory);
     trainer.seed = cli.semilla.unwrap_or(1);
+    // Guía 2 por defecto al conversar (F1 0.051 -> 0.072 con el cerebro de 140 MB); en evaluar,
+    // 0 salvo que se pida, para que las cifras sigan siendo comparables.
+    let chatting = matches!(cli.command.as_str(), "chat" | "preguntar");
+    trainer.guidance = cli.guia.unwrap_or(if chatting { 2.0 } else { 0.0 });
     trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
     for name in &cli.apagar {
         let i = memory::COMPONENT_NAMES
@@ -534,11 +544,11 @@ fn run() -> Result<()> {
             // Never saved afterwards: evaluation must not change the brain on disk.
             t.evaluate(&mut sources, cli.muestras.unwrap_or(30), cli.largo.unwrap_or(trainer::GEN_EVAL_LEN))
         }
-        "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(800), cli.detalles),
+        "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(2000), cli.detalles),
         "preguntar" => {
             let q = cli.text.clone().context("Uso: logos preguntar \"tu pregunta\"")?;
             let mut t = trained_trainer(&cli)?;
-            let r = t.answer(&q, cli.largo.unwrap_or(800), cli.detalles)?;
+            let r = t.answer(&q, cli.largo.unwrap_or(2000), cli.detalles)?;
             println!("\nlogos> {}\n", r);
             trainer::compile_rust_block_if_present(&r);
             Ok(())

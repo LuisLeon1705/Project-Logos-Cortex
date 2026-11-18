@@ -327,7 +327,7 @@ impl LogosTrainer {
                     let mut m = self.memory.clone();
                     let mut st = CortexState::new(cx.dims());
                     read_input_into(&mut m, Some((&cx, &mut st)), &format!("P: {} R: ", q));
-                    generate_answer_rule(&mut m, Some((&cx, &mut st)), 400, true, 0.0, self.seed, *rule)
+                    generate_answer_rule(&mut m, Some((&cx, &mut st)), 400, true, 0.0, self.seed, *rule, None)
                 })
                 .collect();
             let mut acc = GenAcc::default();

@@ -329,3 +329,18 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
 - En todos los bytes, α ≥ 1 rompe palabras («artirón», «redució»): dentro de una palabra lo que cuenta es la ortografía, y la guía la deforma. Solo al empezar palabra, las palabras salen enteras (idioma 97–99 %), pero el F1 sube menos (0.051 → 0.061).
 - **Conclusión:** la información de la pregunta está en el modelo y la guía la saca a la superficie, pero no alcanza para responder bien: el F1 sigue en 0.06–0.08. Es una mejora de decodificación modesta, no un arreglo.
 
+**Integrada en `chat`, `preguntar` y `evaluar` (`--guia α`), con decaimiento en los 3 primeros bytes de cada palabra:** `a = α`, `α/2` y `α/4`, y 0 desde el cuarto byte. Así la guía elige la raíz temática y el modelo escribe la terminación. Cerebro de 140 MB, 150 preguntas:
+
+| `--guia` | Cierre | Bytes | Idioma | F1 |
+|---:|---:|---:|---:|---:|
+| 0 | 97 % | 169 | 92 % | 0.051 |
+| 1 | 96 % | 118 | 99 % | 0.061 |
+| **2** | 91 % | 130 | 97 % | **0.072** |
+| 4 | 74 % | 184 | 86 % | 0.062 |
+
+- Es el mejor equilibrio medido: casi el F1 de la guía en todos los bytes (0.077), pero sin romper palabras.
+- «¿Cuántos minutos hay en 24 horas?» → «Hay 144 y 65 días hay 1440 minutos.»: el dato correcto aparece por primera vez.
+- **Por defecto, `--guia 2` en `chat` y `preguntar`**. En `evaluar` es 0, salvo que se pida, para que las cifras sigan siendo comparables.
+- El límite de respuesta en `chat` y `preguntar` sube a 2 000 bytes (`--largo` o `--max-bytes`).
+- La guía duplica el cálculo por byte: dos pasos del Córtex en la CPU.
+

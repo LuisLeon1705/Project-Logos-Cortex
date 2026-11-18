@@ -108,6 +108,8 @@ pub struct LogosTrainer {
     pub cortex: Option<crate::cortex::Cortex>,
     /// Recurrent state of the cortex during chat and generation.
     pub cortex_state: Option<CortexState>,
+    /// Contrastive guidance on the question when answering (`--guia α`; 0 = off).
+    pub guidance: f32,
 }
 
 /// Small piece of `Memory` state that generation temporarily modifies.
@@ -141,6 +143,7 @@ impl LogosTrainer {
             seed: 1,
             cortex: None,
             cortex_state: None,
+            guidance: 0.0,
         }
     }
 
@@ -813,7 +816,9 @@ impl LogosTrainer {
         let mut examples: Vec<String> = Vec::new();
         let mut per_dataset: Vec<String> = Vec::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
-            let label = if factor == 0.0 {
+            let label = if factor == 0.0 && self.guidance > 0.0 {
+                format!("voraz + guía α={}", self.guidance)
+            } else if factor == 0.0 {
                 "voraz".to_string()
             } else {
                 format!("muestreo T={:.2} (×{:.1})", factor * fitted_temp, factor)
@@ -837,7 +842,10 @@ impl LogosTrainer {
                         let cx = self.cortex.as_ref().zip(st.as_mut());
                         let mut cx = cx;
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
-                        generate_answer(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed)
+                        let mut uncond = guidance_side(&mem, self.cortex.as_ref(), self.guidance);
+                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: self.guidance, mem: m, st: s });
+                        let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
+                        (b, r)
                     })
                     .collect();
                 let (mut ds_n, mut ds_end, mut ds_len) = (0usize, 0usize, 0usize);
@@ -996,7 +1004,7 @@ impl LogosTrainer {
         read_input_into(&mut self.memory, cx, input);
     }
 
-    /// Generates up to `max_len` bytes from the current state (see [`generate_answer`]).
+    /// Generates up to `max_len` bytes from the current state (see [`generate_answer_rule`]).
     pub fn generate(&mut self, _prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> String {
         let (bytes, _) = self.generate_bytes(None, max_len, stop_at_end);
         String::from_utf8_lossy(&bytes).into_owned()
@@ -1008,7 +1016,10 @@ impl LogosTrainer {
             self.cortex_state = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
         }
         let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
-        generate_answer(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed)
+        let mut uncond = guidance_side(&self.memory, self.cortex.as_ref(), self.guidance);
+        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: self.guidance, mem: m, st: s });
+        let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed, EndRule::default(), guide);
+        (b, r)
     }
 
     /// Answers a question: reads `P: <pregunta> R: ` and generates until the model ends the turn.
@@ -1144,6 +1155,19 @@ pub(crate) fn next_mixed_sample(
     Ok(None)
 }
 
+/// The unconditioned copy for contrastive guidance: `mem`'s learned state having read the
+/// protocol without a question. `None` without a cortex, with `alpha` 0, or outside an answer.
+pub(crate) fn guidance_side(mem: &Memory, cortex: Option<&Cortex>, alpha: f32) -> Option<(Memory, CortexState)> {
+    let c = cortex?;
+    if alpha <= 0.0 || !mem.in_response_segment {
+        return None;
+    }
+    let mut m = mem.clone();
+    let mut st = CortexState::new(c.dims());
+    read_input_into(&mut m, Some((c, &mut st)), "P:  R: ");
+    Some((m, st))
+}
+
 /// Reads `input` after an end-of-sample byte into `mem` (and the cortex state, if any),
 /// without learning.
 pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut CortexState)>, input: &str) {
@@ -1173,6 +1197,47 @@ pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut Co
 /// far (deterministic, no `rand`). With `stop_at_end`, generation also ends when the model
 /// writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the marker is
 /// not part of the answer.
+/// The unconditioned side of contrastive guidance: a copy of the stream that read the protocol
+/// without a question (`P:  R: `), and how strongly to steer away from it.
+pub(crate) struct Guide<'a> {
+    pub(crate) alpha: f32,
+    pub(crate) mem: &'a mut Memory,
+    pub(crate) st: &'a mut CortexState,
+}
+
+/// Guidance weight by position in the current word: 1, 1/2, 1/4 for its first three bytes
+/// (0 = the next byte starts a word), then 0.
+fn word_decay(history: &[u8; HISTORY_LEN]) -> f32 {
+    let letter = |b: u8| b.is_ascii_alphanumeric() || b >= 0x80;
+    let pos = history.iter().rev().take_while(|&&b| letter(b)).count();
+    match pos {
+        0 => 1.0,
+        1 => 0.5,
+        2 => 0.25,
+        _ => 0.0,
+    }
+}
+
+/// The cortex logits for the next byte after `history` while generating (`mem` holds the
+/// conversation state, `st` the recurrent state).
+pub(crate) fn cortex_potentials(c: &Cortex, mem: &Memory, st: &mut CortexState, history: &[u8; HISTORY_LEN], feat: &mut [f32], logp: &mut [f32]) -> [f32; BYTE_VOCAB] {
+    let scores = mem.component_scores(history);
+    crate::cortex::table_features(&scores, mem, feat);
+    crate::cortex::table_logp(&scores, logp);
+    let prev = history[HISTORY_LEN - 1];
+    let mut flags = crate::cortex::FLAG_VALID;
+    if prev == END_OF_SAMPLE {
+        flags |= crate::cortex::FLAG_RESET;
+    }
+    if mem.in_prompt_segment {
+        flags |= crate::cortex::FLAG_PROMPT;
+    }
+    if mem.in_response_segment {
+        flags |= crate::cortex::FLAG_RESP;
+    }
+    c.step(st, prev, feat, logp, flags)
+}
+
 /// When the end byte may be chosen while generating (diagnostics; the default allows it always).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EndRule {
@@ -1182,19 +1247,7 @@ pub(crate) struct EndRule {
     pub(crate) min_len: usize,
 }
 
-pub(crate) fn generate_answer(
-    mem: &mut Memory,
-    cx: Option<(&Cortex, &mut CortexState)>,
-    max_len: usize,
-    stop_at_end: bool,
-    temperature: f32,
-    seed: u64,
-) -> (Vec<u8>, StopReason) {
-    let (b, r, _) = generate_answer_rule(mem, cx, max_len, stop_at_end, temperature, seed, EndRule::default());
-    (b, r)
-}
-
-/// [`generate_answer`] with an [`EndRule`]; also returns the probability of the end byte at
+/// Generates up to `max_len` bytes with an [`EndRule`] and optional contrastive [`Guide`]; also returns the probability of the end byte at
 /// the last step (when it stopped by itself, how sure it was).
 pub(crate) fn generate_answer_rule(
     mem: &mut Memory,
@@ -1204,8 +1257,10 @@ pub(crate) fn generate_answer_rule(
     temperature: f32,
     seed: u64,
     rule: EndRule,
+    mut guide: Option<Guide<'_>>,
 ) -> (Vec<u8>, StopReason, f32) {
     let mut p_end = 0.0f32;
+    let mut guide_history = guide.as_ref().map_or([b' '; HISTORY_LEN], |g| g.mem.history);
     let snapshot = GenerationSnapshot {
         conv_history: mem.conv_history,
         brace_depth: mem.brace_depth,
@@ -1225,24 +1280,23 @@ pub(crate) fn generate_answer_rule(
 
     for step in 0..max_len {
         let potentials = match cx.as_mut() {
-            Some((c, st)) => {
-                let scores = mem.component_scores(&probe_history);
-                crate::cortex::table_features(&scores, mem, &mut feat);
-                crate::cortex::table_logp(&scores, &mut logp);
-                let prev = probe_history[HISTORY_LEN - 1];
-                let mut flags = crate::cortex::FLAG_VALID;
-                if prev == END_OF_SAMPLE {
-                    flags |= crate::cortex::FLAG_RESET;
-                }
-                if mem.in_prompt_segment {
-                    flags |= crate::cortex::FLAG_PROMPT;
-                }
-                if mem.in_response_segment {
-                    flags |= crate::cortex::FLAG_RESP;
-                }
-                c.step(st, prev, &feat, &logp, flags)
-            }
+            Some((c, st)) => cortex_potentials(c, mem, st, &probe_history, &mut feat, &mut logp),
             None => mem.predict(&probe_history),
+        };
+        // Contrastive guidance on the question: (1+a) logits(with) - a logits(without), with a
+        // = alpha on the first byte of a word, alpha/2 on the second, alpha/4 on the third and
+        // 0 afterwards, so the guidance picks the stem and the model spells the ending.
+        let potentials = match (guide.as_mut(), cx.as_ref()) {
+            (Some(g), Some((c, _))) if g.alpha > 0.0 && mem.in_response_segment => {
+                let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp);
+                let a = g.alpha * word_decay(&probe_history);
+                let mut pot = [0.0f32; BYTE_VOCAB];
+                for b in 0..BYTE_VOCAB {
+                    pot[b] = (1.0 + a) * potentials[b] - a * lu[b];
+                }
+                pot
+            }
+            _ => potentials,
         };
         let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
         {
@@ -1300,6 +1354,12 @@ pub(crate) fn generate_answer_rule(
         }
         mem.update_delimiter_depth(chosen);
         mem.advance_generation_cursor(chosen);
+        if let Some(g) = guide.as_mut() {
+            g.mem.update_delimiter_depth(chosen);
+            g.mem.advance_generation_cursor(chosen);
+            guide_history.copy_within(1..HISTORY_LEN, 0);
+            guide_history[HISTORY_LEN - 1] = chosen;
+        }
         out_bytes.push(chosen);
         stream_hash = (stream_hash ^ chosen as u64).wrapping_mul(0x0000_0100_0000_01B3);
         recent_dodecagrams.push((dodeca_bucket, chosen));
