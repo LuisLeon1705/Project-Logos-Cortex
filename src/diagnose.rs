@@ -97,7 +97,7 @@ fn walk(base: &Memory, cx: &Cortex, question: &str, answer: &str, drop_q_tables:
 }
 
 impl LogosTrainer {
-    pub fn diagnose(&mut self, sources: &mut [WeightedSource], samples_per_source: usize) -> Result<()> {
+    pub fn diagnose(&mut self, sources: &mut [WeightedSource], samples_per_source: usize, window: usize) -> Result<()> {
         let Some(cx) = self.cortex.clone() else {
             bail!("este cerebro no tiene Córtex: `diagnosticar` mide cómo llega la pregunta al Córtex");
         };
@@ -140,7 +140,8 @@ impl LogosTrainer {
         let mut no_q = cx.clone();
         let lay = no_q.layout.clone();
         let d = no_q.dims().d;
-        no_q.params[lay.w_q..lay.w_q + d * d].iter_mut().for_each(|x| *x = 0.0);
+        let nq = no_q.dims().q;
+        no_q.params[lay.w_q..lay.w_q + nq * d * d].iter_mut().for_each(|x| *x = 0.0);
         let mem = &self.memory;
         let run = |mode: Mode| -> Vec<Vec<Rec>> {
             (0..n)
@@ -213,7 +214,7 @@ impl LogosTrainer {
         );
         // Truncated BPTT: share of answer bytes that can share a 64-step window with at least
         // the last question byte (window phase uniform: 1 - distance / 64).
-        let window = 64.0f64;
+        let window = window as f64;
         let mut share = 0.0f64;
         let mut cnt = 0u64;
         for r in own.iter().flatten().filter(|r| r.in_answer) {
@@ -222,8 +223,10 @@ impl LogosTrainer {
             cnt += 1;
         }
         println!(
-            "  BPTT de 64 pasos: solo el {:.1} % de los bytes de respuesta (en promedio) comparte ventana con algún byte de su pregunta;\n  el resto aprende a leer q, pero su error no llega a cómo se codifica la pregunta.",
-            100.0 * share / cnt.max(1) as f64
+            "  BPTT de {} pasos: el {:.1} % de los bytes de respuesta (en promedio) comparte ventana con algún byte de su pregunta;\n  el resto aprende a leer q, pero su error no llega a cómo se codifica la pregunta. Córtex: q en {} capa(s).",
+            window,
+            100.0 * share / cnt.max(1) as f64,
+            cx.dims().q
         );
 
         println!("\n  2. ¿DÓNDE ESTÁ LA PÉRDIDA? (muestras de conversación, su pregunta)");

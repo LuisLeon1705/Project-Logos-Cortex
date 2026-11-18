@@ -262,3 +262,34 @@ Con GRU L = 3 en TF32, 235 MB serían ~16–24 min, frente a 33.8 de V6.
 - Lo que se pierde con 140 MB es TinyStories (0.889–0.940 frente a 0.819–0.864), por eso el BPB total sube 0.022.
 - **Conclusión:** la caída del cierre no es por tener más datos sino por la proporción: el modelo aprende a terminar como terminan los cuentos. A 140 MB las respuestas salen cortas (169 B, frente a una media real de 374) y el F1 baja a 0.051, aunque el F1 varía mucho entre semillas.
 
+### Cómo llega la pregunta a la respuesta (`logos diagnosticar`)
+
+Sin entrenar, sobre las 150 preguntas reservadas: BPB de los bytes de la respuesta con su pregunta, y cuánto empeora con la pregunta de otra muestra, sin vector de pregunta y sin las tablas de la pregunta (puente y palP), por tramo de la respuesta.
+
+| Cerebro de 140 MB | 0–15 B | 16–63 | 64–127 | 128+ | todo |
+|---|---:|---:|---:|---:|---:|
+| su pregunta | 1.893 | 1.196 | 1.507 | 1.345 | 1.370 |
+| pregunta de otra muestra | +0.602 | +0.167 | +0.101 | +0.149 | +0.164 |
+| sin `q` | +0.215 | +0.080 | +0.161 | +0.069 | +0.087 |
+| sin puente ni palP | +0.523 | +0.228 | +0.176 | +0.174 | +0.195 |
+
+- La pregunta sí llega, sobre todo por las tablas de la pregunta. La compuerta de palP es la más alta en las respuestas (1.22).
+- `q` ya era la media de los estados de la primera capa sobre toda la pregunta, no el último estado.
+- Con BPTT de 64 pasos, solo el 7.4 % de los bytes de respuesta comparte ventana con algún byte de su pregunta (111 bytes de media).
+- La pregunta es el 24 % de los bytes de conversación (BPB 1.086); la respuesta, el 76 % (1.370).
+- **Respuestas cortas:**
+  - tras un `.`, `!` o `?` que no es el final, el byte de fin tiene p = 0.19 y gana el 20 % de las veces; al parar, p = 0.63 de media;
+  - reglas de decodificación: «no antes de 250 bytes» da 308 bytes, cierre 85 % y F1 0.056 (sin regla: 169 bytes, 97 %, 0.051); «p(fin) ≥ 0.7» da 285 bytes y cierre 52 %;
+  - alargarlas apenas sube el F1: el problema es el contenido.
+
+**Probado y descartado (20 MB, semilla 1):** `q` en las 3 capas (cada una con su `W_q,l`, `--q-capas 3`) y ventanas más largas (`--ventana 128 --micro 64`, `--ventana 256 --micro 32`, con los mismos pasos de AdamW):
+
+| Variante | BPB total / resp. | Otra pregunta | Sin `q` | Cierre | Idioma | F1 | B/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `q` en 1 capa, ventana 64 (por defecto) | 1.338 / 1.549 | +0.155 | +0.033 | 73 % | 92 % | 0.092 | ~180 000 |
+| `q` en 3, ventana 64 | 1.347 / 1.565 | +0.166 | +0.047 | 100 % | 84 % | 0.046 | ~163 000 |
+| `q` en 3, ventana 128 | 1.342 / 1.569 | +0.139 | +0.050 | 90 % | 91 % | 0.057 | ~166 000 |
+| `q` en 3, ventana 256 | 1.334 / 1.563 | +0.173 | +0.053 | 92 % | 84 % | 0.037 | ~117 000 |
+
+El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no sube, y el BPB en respuestas empeora un poco (+0.014–0.020, en el borde del ruido entre semillas). Con ventanas de 256, el 25.6 % de los bytes de respuesta comparte ventana con su pregunta (frente al 7.4 %) sin ganar nada: el cuello de botella no era el camino del gradiente.
+

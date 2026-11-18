@@ -34,11 +34,13 @@ pub struct CortexOptions {
     pub warmup: u64,
     pub seed: u64,
     pub tf32: bool,
+    /// Layers that receive the question vector in a new cortex (see `Dims::q`).
+    pub q_layers: usize,
 }
 
 impl Default for CortexOptions {
     fn default() -> Self {
-        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true }
+        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1 }
     }
 }
 
@@ -156,7 +158,7 @@ impl LogosTrainer {
     pub fn train_cortex(&mut self, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, opts: CortexOptions) -> Result<()> {
         anyhow::ensure!(opts.streams % opts.micro == 0, "--flujos debe ser múltiplo de --micro");
         self.memory.learning_enabled = true;
-        let cortex = self.cortex.take().unwrap_or_else(|| Cortex::new(Dims::DEFAULT, opts.seed));
+        let cortex = self.cortex.take().unwrap_or_else(|| Cortex::new(Dims { q: opts.q_layers.clamp(1, Dims::DEFAULT.l), ..Dims::DEFAULT }, opts.seed));
         let dims = cortex.dims();
         let mut gpu = GpuCortex::new(&cortex, opts.streams, opts.micro, opts.window, opts.hyper, opts.tf32)?;
         self.cortex = Some(cortex);
@@ -178,8 +180,8 @@ impl LogosTrainer {
 
         println!("==========================================================================================");
         println!(
-            "  LOGOS-CORTEX :: ENTRENAMIENTO DEL CÓRTEX ({} capas GRU x {} | {} flujos x {} pasos | micro-lotes de {} | {})",
-            dims.l, dims.d, opts.streams, opts.window, opts.micro, if opts.tf32 { "TF32" } else { "FP32" }
+            "  LOGOS-CORTEX :: ENTRENAMIENTO DEL CÓRTEX ({} capas GRU x {}, q en {} | {} flujos x {} pasos | micro-lotes de {} | {})",
+            dims.l, dims.d, dims.q, opts.streams, opts.window, opts.micro, if opts.tf32 { "TF32" } else { "FP32" }
         );
         println!(
             "  {} parámetros | lr {} | aux {} | abandono de tablas 24/48 B {:.0} % | Ctrl+C guarda y sale",

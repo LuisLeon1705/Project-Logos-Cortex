@@ -122,6 +122,8 @@ pub struct GpuCortex {
     layers: Vec<LayerBufs>,
     q: CudaSlice<f32>,
     qc: CudaSlice<f32>,
+    /// Gradient reaching the question vector (summed over the receiving layers).
+    dq: CudaSlice<f32>,
     xho: CudaSlice<f32>,
     rso: CudaSlice<f32>,
     hh: CudaSlice<f32>,
@@ -280,6 +282,7 @@ impl GpuCortex {
             layers,
             q: z(n * d)?,
             qc: z(n)?,
+            dq: z(n * d)?,
             xho: z(n * d)?,
             rso: z(n)?,
             hh: z(n * d)?,
@@ -317,7 +320,7 @@ impl GpuCortex {
     /// in `grads` (summed over calls until [`Self::optimizer_step`]) and the new recurrent state
     /// of those streams in the carried buffers.
     pub fn forward_backward(&mut self, mb: usize, batch: &Batch) -> Result<()> {
-        let Dims { d, l, e, f, k } = self.dims;
+        let Dims { d, l, e, f, k, q: nq } = self.dims;
         let (g, xd) = (self.dims.g(), self.dims.x());
         let (bm, t) = (self.bm, self.t);
         let n = bm * t;
@@ -375,7 +378,9 @@ impl GpuCortex {
                 let qr = mb * bm * d..(mb + 1) * bm * d;
                 launch!(s, &self.f.q_scan_fwd, grid(bm * d), &lb.s, &self.flags, &mut self.qsum.slice_mut(qr), &self.qcnt.slice(mb * bm..(mb + 1) * bm), &mut self.q, &mut self.qc, &t_i, &bm_i, &d_i);
                 launch!(s, &self.f.q_count_update, grid(bm), &mut self.qcnt.slice_mut(mb * bm..(mb + 1) * bm), &self.qc, &t_i, &bm_i);
-                gemm(&self.blas, false, true, n, d, d, &self.q, d, &self.params.slice(p(lay.w_q, d * d)), d, 0.0, &mut self.ta, d)?;
+            }
+            if li < nq {
+                gemm(&self.blas, false, true, n, d, d, &self.q, d, &self.params.slice(p(lay.w_q + li * d * d, d * d)), d, 0.0, &mut self.ta, d)?;
                 launch!(s, &self.f.masked_add, grid(n * d), &mut self.yb, &self.ta, &self.flags, &n_i, &d_i);
             }
             std::mem::swap(&mut self.ya, &mut self.yb);
@@ -407,12 +412,18 @@ impl GpuCortex {
             let lb = &self.layers[li];
             // Gradient reaching this layer's state: dY (residual), plus the question path.
             let ds_ext_is_da = li == 0;
-            if li == 0 {
+            if li < nq {
+                // dy of this layer's output reaches q through W_q,l (answer steps only); the
+                // contributions of every receiving layer add up in `dq`.
+                let wq = lay.w_q + li * d * d;
+                let beta = if li + 1 == nq { 0.0 } else { 1.0 };
                 launch!(s, &self.f.masked_copy, grid(n * d), &mut self.ta, &self.dy, &self.flags, &n_i, &d_i);
-                gemm(&self.blas, true, false, d, d, n, &self.ta, d, &self.q, d, 1.0, &mut gr_.slice_mut(p(lay.w_q, d * d)), d)?;
-                gemm(&self.blas, false, false, n, d, d, &self.ta, d, &self.params.slice(p(lay.w_q, d * d)), d, 0.0, &mut self.tp, d)?;
+                gemm(&self.blas, true, false, d, d, n, &self.ta, d, &self.q, d, 1.0, &mut gr_.slice_mut(p(wq, d * d)), d)?;
+                gemm(&self.blas, false, false, n, d, d, &self.ta, d, &self.params.slice(p(wq, d * d)), d, beta, &mut self.dq, d)?;
+            }
+            if li == 0 {
                 s.memcpy_dtod(&self.dy, &mut self.da)?;
-                launch!(s, &self.f.q_scan_bwd, grid(bm * d), &self.tp, &self.qc, &self.flags, &mut self.da, &t_i, &bm_i, &d_i);
+                launch!(s, &self.f.q_scan_bwd, grid(bm * d), &self.dq, &self.qc, &self.flags, &mut self.da, &t_i, &bm_i, &d_i);
             }
             for ts in (0..t).rev() {
                 let rr = ts * bm * d..(ts + 1) * bm * d;
@@ -577,7 +588,7 @@ mod tests {
     /// differences of the CPU loss (FP32 GEMMs, small sizes).
     #[test]
     fn gradient_matches_finite_differences() -> Result<()> {
-        let dims = Dims { d: 16, l: 2, e: 8, f: 64, k: K_TABLES };
+        let dims = Dims { d: 16, l: 2, e: 8, f: 64, k: K_TABLES, q: 2 };
         let (b, t) = (4, 12);
         let mut c = Cortex::new(dims, 11);
         // Non-zero output and question weights so every path carries gradient.
@@ -586,7 +597,7 @@ mod tests {
         for i in 0..lay.total {
             z = z.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let u = ((z >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            if (lay.w_q..lay.w_q + dims.d * dims.d).contains(&i)
+            if (lay.w_q..lay.w_q + dims.q * dims.d * dims.d).contains(&i)
                 || (lay.w_out..lay.w_out + V * dims.d).contains(&i)
                 || (lay.w_g..lay.w_g + dims.k * dims.d).contains(&i)
             {
@@ -613,7 +624,8 @@ mod tests {
         };
         let (d, g, xd) = (dims.d, dims.g(), dims.x());
         add("w_in", lay.w_in, d * xd);
-        add("w_q", lay.w_q, d * d);
+        add("w_q0", lay.w_q, d * d);
+        add("w_q1", lay.w_q + d * d, d * d);
         add("w_out", lay.w_out, V * d);
         add("w_g", lay.w_g, dims.k * d);
         add("emb", lay.emb, V * dims.e);

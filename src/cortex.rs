@@ -33,7 +33,10 @@ pub const FLAG_RESP: i32 = 4;
 pub const FLAG_VALID: i32 = 8;
 
 /// Marks the cortex block at the end of a checkpoint.
-const CORTEX_MAGIC: &[u8; 4] = b"CRTX";
+/// Marks the cortex block at the end of a checkpoint (`CRTX`: first version, question
+/// vector into one layer only; `CRT2` stores `Dims::q`).
+const CORTEX_MAGIC: &[u8; 4] = b"CRT2";
+const CORTEX_MAGIC_V1: &[u8; 4] = b"CRTX";
 
 /// Sizes of the cortex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +51,17 @@ pub struct Dims {
     pub f: usize,
     /// Table distributions.
     pub k: usize,
+    /// Layers that receive the question vector, each through its own `W_q,l` (1 = only the
+    /// output of the first layer, as in the first version; `l` = after every layer).
+    pub q: usize,
 }
 
 impl Dims {
     /// The design of `docs/DISENO_CORTEX.md`: 3 GRU layers of 512, 128-dim byte embedding,
     /// 64 table features, 10 tables (5.26 M parameters).
-    pub const DEFAULT: Dims = Dims { d: 512, l: 3, e: 128, f: 64, k: K_TABLES };
+    /// `q` = 1: the question vector into the first layer only. In every layer (`--q-capas 3`)
+    /// it did not help at 20 MB (DISENO_CORTEX.md, section 9).
+    pub const DEFAULT: Dims = Dims { d: 512, l: 3, e: 128, f: 64, k: K_TABLES, q: 1 };
     pub fn g(&self) -> usize {
         3 * self.d
     }
@@ -95,7 +103,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(dims: Dims) -> Self {
-        let Dims { d, l, e, f, k } = dims;
+        let Dims { d, l, e, f, k, q } = dims;
         let g = 3 * d;
         let mut off = 0usize;
         let mut take = |n: usize| {
@@ -104,7 +112,8 @@ impl Layout {
             o
         };
         let w_in = take(d * (e + f));
-        let w_q = take(d * d);
+        // One question projection per receiving layer, contiguous.
+        let w_q = take(q * d * d);
         let mut wx = Vec::new();
         for _ in 0..l {
             wx.push((take(g * d), take(g * d)));
@@ -280,20 +289,19 @@ impl Cortex {
                 s[i] = (1.0 - z) * n + z * s[i];
                 y[i] += s[i];
             }
-            if li == 0 {
-                if flags & FLAG_PROMPT != 0 {
-                    for i in 0..d {
-                        state.q_sum[i] += s[i];
-                    }
-                    state.q_cnt += 1.0;
+            if li == 0 && flags & FLAG_PROMPT != 0 {
+                for i in 0..d {
+                    state.q_sum[i] += s[i];
                 }
-                if flags & FLAG_RESP != 0 && state.q_cnt > 0.0 {
-                    let q: Vec<f32> = state.q_sum.iter().map(|v| v / state.q_cnt).collect();
-                    let mut yq = vec![0.0f32; d];
-                    gemv(&p[lay.w_q..lay.w_q + d * d], &q, &mut yq);
-                    for i in 0..d {
-                        y[i] += yq[i];
-                    }
+                state.q_cnt += 1.0;
+            }
+            if li < lay.dims.q && flags & FLAG_RESP != 0 && state.q_cnt > 0.0 {
+                let q: Vec<f32> = state.q_sum.iter().map(|v| v / state.q_cnt).collect();
+                let mut yq = vec![0.0f32; d];
+                let wq = lay.w_q + li * d * d;
+                gemv(&p[wq..wq + d * d], &q, &mut yq);
+                for i in 0..d {
+                    y[i] += yq[i];
                 }
             }
         }
@@ -323,7 +331,7 @@ impl Cortex {
     pub fn write_to(&self, w: &mut dyn Write) -> Result<()> {
         w.write_all(CORTEX_MAGIC)?;
         let dm = self.dims();
-        for v in [dm.d, dm.l, dm.e, dm.f, dm.k] {
+        for v in [dm.d, dm.l, dm.e, dm.f, dm.k, dm.q] {
             w.write_all(&(v as u32).to_le_bytes())?;
         }
         w.write_all(&self.adam_step.to_le_bytes())?;
@@ -339,16 +347,18 @@ impl Cortex {
         if r.read_exact(&mut magic).is_err() {
             return Ok(None);
         }
-        if &magic != CORTEX_MAGIC {
-            bail!("bloque desconocido al final del cerebro: {:?}", String::from_utf8_lossy(&magic));
-        }
-        let mut v = [0usize; 5];
+        let fields = match &magic {
+            m if m == CORTEX_MAGIC => 6,
+            m if m == CORTEX_MAGIC_V1 => 5,
+            _ => bail!("bloque desconocido al final del cerebro: {:?}", String::from_utf8_lossy(&magic)),
+        };
+        let mut v = [1usize; 6];
         let mut b4 = [0u8; 4];
-        for x in v.iter_mut() {
+        for x in v.iter_mut().take(fields) {
             r.read_exact(&mut b4)?;
             *x = u32::from_le_bytes(b4) as usize;
         }
-        let dims = Dims { d: v[0], l: v[1], e: v[2], f: v[3], k: v[4] };
+        let dims = Dims { d: v[0], l: v[1], e: v[2], f: v[3], k: v[4], q: v[5] };
         let mut b8 = [0u8; 8];
         r.read_exact(&mut b8)?;
         let mut c = Cortex::new(dims, 0);
@@ -481,12 +491,13 @@ mod tests {
     fn layout_counts_match_the_design() {
         let l = Layout::new(Dims::DEFAULT);
         assert_eq!(l.total, 5_262_090);
+        assert_eq!(Layout::new(Dims { q: 3, ..Dims::DEFAULT }).total, 5_262_090 + 2 * 512 * 512);
         assert_eq!(l.decay_len, l.emb);
     }
 
     #[test]
     fn untrained_cortex_predicts_like_the_tables() {
-        let dims = Dims { d: 16, l: 2, e: 8, f: 64, k: K_TABLES };
+        let dims = Dims { d: 16, l: 2, e: 8, f: 64, k: K_TABLES, q: 2 };
         let c = Cortex::new(dims, 7);
         let mut st = CortexState::new(dims);
         let mut logp = vec![-(BYTE_VOCAB as f32).ln(); K_TABLES * BYTE_VOCAB];
@@ -502,7 +513,7 @@ mod tests {
 
     #[test]
     fn checkpoint_block_round_trips() -> Result<()> {
-        let dims = Dims { d: 8, l: 2, e: 4, f: 64, k: K_TABLES };
+        let dims = Dims { d: 8, l: 2, e: 4, f: 64, k: K_TABLES, q: 2 };
         let mut c = Cortex::new(dims, 3);
         c.adam_step = 42;
         c.adam_m[5] = 0.25;

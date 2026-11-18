@@ -76,7 +76,8 @@ OPCIONES
                             con las tablas: --flujos N (512), --micro N (128 flujos por paso de
                             AdamW), --ventana N (64 pasos de BPTT), --lr x (0.002), --aux x (peso
                             de la pérdida de la cabeza propia, 0), --abandono x (0.15: oculta las
-                            tablas de 24/48 B), --sin-tf32 (GEMM en FP32)
+                            tablas de 24/48 B), --sin-tf32 (GEMM en FP32), --q-capas N
+                            (capas que reciben el vector de la pregunta, 1)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
@@ -121,6 +122,7 @@ struct Cli {
     aux: Option<f32>,
     abandono: Option<f32>,
     sin_tf32: bool,
+    q_capas: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
     datasets: Option<PathBuf>,
@@ -179,6 +181,7 @@ fn parse_cli() -> Result<Cli> {
             "--aux" => cli.aux = Some(value(&mut i, a)?.parse().context("--aux")?),
             "--abandono" => cli.abandono = Some(value(&mut i, a)?.parse().context("--abandono")?),
             "--sin-tf32" => cli.sin_tf32 = true,
+            "--q-capas" => cli.q_capas = Some(value(&mut i, a)?.parse().context("--q-capas")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
             "--cerebro" => cli.cerebro = Some(PathBuf::from(value(&mut i, a)?)),
@@ -401,6 +404,9 @@ fn train_cortex(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: Tr
     }
     o.seed = cli.semilla.unwrap_or(1);
     o.tf32 = !cli.sin_tf32;
+    if let Some(v) = cli.q_capas {
+        o.q_layers = v;
+    }
     t.train_cortex(sources, limits, stop, o)
 }
 
@@ -529,7 +535,7 @@ fn run() -> Result<()> {
         "diagnosticar" => {
             let mut sources = open_sources(&cli)?;
             let mut t = trained_trainer(&cli)?;
-            t.diagnose(&mut sources, cli.muestras.unwrap_or(30))
+            t.diagnose(&mut sources, cli.muestras.unwrap_or(30), cli.ventana.unwrap_or(64))
         }
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),
