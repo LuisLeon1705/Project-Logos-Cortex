@@ -53,7 +53,7 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `.\logos chat` | Conversación interactiva. Escribe `/continuar <texto>` para continuar un texto libre y `salir` para terminar. |
 | `.\logos preguntar "texto"` | Hace una sola pregunta y sale. |
 | `.\logos continuar "texto"` | Continúa un texto libre (cuento, código) sin el formato pregunta/respuesta. |
-| `.\logos estado` | Muestra el cerebro guardado, los datasets descargados y cuántas muestras se leyeron de cada uno. |
+| `.\logos estado` | Muestra el cerebro guardado, los datasets descargados y cuántas muestras se leyeron de cada uno. Con `--detalles`, además, los MB de entrenamiento que da cada dataset en una sesión (con `max_vueltas` y `max_mb`). |
 
 ---
 

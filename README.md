@@ -38,6 +38,20 @@ Sin GPU: `.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetr
 - **Línea base, solo tablas + mezcla `confianza`** (20 MB, semilla 1): **1.577 / 1.818 BPB** (total / respuestas); generación voraz: cierre 36 %, idioma 84 %, F1 0.054. En V6, con el estado HDC y el enjambre: 1.570 / 1.772. Sin el enjambre la CPU es 6 veces más rápida (~250 000 B/s con 8 lectores).
 - **Córtex:** a 20 MB, 1.338–1.342 / 1.549–1.561 BPB. **A 235 MB, 1.122 / 1.365** (V6: 1.430 / 1.698), en 23 minutos con una RTX 3070. Las respuestas salen en el idioma correcto (91 %), pero solo un 34 % termina sola y todavía no responden a la pregunta. Con 140 MB, el chat vuelve a ser el 64 % de la mezcla: el BPB en respuestas es el mismo (1.369) y el 97 % de las respuestas termina sola, así que **la receta por defecto es de 140 MB**. Detalles en [docs/DISENO_CORTEX.md](docs/DISENO_CORTEX.md#9-resultados).
 
+## Datasets
+
+Se configuran en [`datasets.json`](datasets.json) (`max_vueltas`, `max_mb` y `peso` por dataset). `logos estado --detalles` muestra cuántos MB da cada uno en una sesión.
+
+| Grupo | Datasets | MB por sesión |
+| :--- | :--- | ---: |
+| Chat en español | alpaca-es, alpaca-gpt4-es, evol-instruct-es, sharegpt-es | 192 |
+| Chat multilingüe | oasst1 | 46 |
+| Chat en inglés | slimorca-en (tope de 250 de 986), dolly-en | 263 |
+| Código | magicoder-oss (varios lenguajes), humaneval-rust, rust-explicado | 199 |
+| Cuentos | tinystories-train (tope de 60), tinystories-valid | 82 |
+
+En total unos 783 MB, el 90 % de diálogo `P:/R:`. Las muestras de conversación admiten preguntas de hasta 1 000 bytes y respuestas de hasta 4 000.
+
 ## Código
 
 | Archivo | Rol |

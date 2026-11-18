@@ -360,3 +360,19 @@ El modelo se apoya algo más en `q`, pero la dependencia total de la pregunta no
 - La **cola larga** mejora todo y es el valor por defecto con la guía (`--guia-corta` vuelve a la anterior).
 - La relectura y la inhibición dan el F1 más alto (0.109), pero el idioma correcto baja al 81–88 %. Quedan como opciones, apagadas.
 
+### Fase 2: más diálogo y tablas de 11.2 GiB (preparado, sin entrenar)
+
+- **Lector `instrucciones_jsonl`:** registros línea a línea en ShareGPT (`conversations`), `instruction/input/output`, `instruction/context/response` (Dolly) o `problem/solution` (Magicoder).
+- **`max_mb` por dataset:** bytes de entrenamiento máximos por sesión.
+- **Límites de muestra:** las preguntas suben de 600 a 1 000 bytes y las respuestas de 2 000 a 4 000. `evol-instruct-es` pasa de 35 a 105 MB útiles y `sharegpt-es` de 13 a 24. Esto cambia algunas muestras reservadas de los datasets antiguos: para comparar cerebros hay que evaluarlos con el mismo código.
+- **Datasets nuevos:** evol-instruct-es, sharegpt-es, dolly-en, slimorca-en (tope de 250 MB) y magicoder-oss. TinyStories-train lleva un tope de 60 MB.
+- **Mezcla resultante** (`logos estado --detalles`), unos 783 MB:
+  - español: 192 MB;
+  - oasst1: 46 MB;
+  - inglés: 263 MB;
+  - código: 199 MB;
+  - cuentos: 82 MB.
+
+  El 90 % es diálogo (antes, a 235 MB, el 38 %). Para slimorca-en y magicoder-oss la cifra es el tamaño del archivo JSONL: el texto útil es algo menor.
+- **Tablas:** `SPARSE_BUDGET_MIB` = [128, 512, 2048, 1536, 1536, 2048] y `WORD_BUDGET_MIB` = [1536, 2048]. Respecto a antes: puente +1 GiB, palP +1, 12 B +0.5 y pal2 +0.5. En total 11.2 GiB; el cerebro ocupará unos 12 GB en disco. Los cerebros anteriores se cargan con sus tamaños.
+

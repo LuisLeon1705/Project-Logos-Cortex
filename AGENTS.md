@@ -11,6 +11,13 @@ El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada
 - **Pregunta → respuesta (`logos diagnosticar`):** la pregunta llega sobre todo por puente y palP (quitarlas cuesta +0.195 BPB en respuestas a 140 MB; quitar `q`, +0.087). Probado y descartado a 20 MB: `q` en las 3 capas y ventanas de BPTT de 128–256 (la dependencia de la pregunta no sube y el BPB en respuestas empeora +0.014–0.020).
 - **Pesos en la pérdida (20 MB):** ×3 en los primeros 64 bytes de la respuesta empeora (1.567 en respuestas). La pregunta ×0.25 mejora los primeros 16 bytes de la respuesta en las dos semillas (−0.088 y −0.071) sin empeorar el total (respuestas 1.552 y 1.540, frente a 1.549 y 1.561): **por defecto 0.25**. La dependencia de la pregunta no cambia (+0.155–0.165).
 - **Guía por contraste al decodificar** (`diagnosticar`, sección 4; 140 MB): `(1+α)·logits(con pregunta) − α·logits(sin pregunta)`. Con α = 1 en todos los bytes, F1 0.051 → 0.077, pero rompe palabras; solo al empezar palabra, F1 0.061 con las palabras enteras (idioma 99 %). Pega las respuestas al tema, pero no las hace correctas. **Integrada como `--guia α`** con decaimiento en los 3 primeros bytes de cada palabra: α = 2 da F1 0.072, idioma 97 % y cierre 91 %. Es el valor por defecto en `chat` y `preguntar`; en `evaluar`, 0 salvo que se pida. Con la **cola larga** (1, .6, .35, .2 y .1 hasta acabar la palabra; por defecto): F1 0.090, cierre 97 %, idioma 97 %, y «¿Cuántos minutos hay en 24 horas?» → «Hay 1440 minutos en 24 horas.». La relectura de palabra (`--releer`) y la inhibición de retorno (`--inhibir`) suben el F1 hasta 0.109 pero bajan el idioma al 81–88 %: opciones, apagadas.
+- **Fase 2 (datos y tablas):**
+  - lector `instrucciones_jsonl` y `max_mb` por dataset;
+  - preguntas de hasta 1 000 bytes y respuestas de hasta 4 000;
+  - cinco datasets nuevos (evol-instruct-es, sharegpt-es, dolly-en, slimorca-en con 250 MB y magicoder-oss) y TinyStories-train con 60 MB: unos 783 MB por sesión, el 90 % de diálogo (`logos estado --detalles`);
+  - tablas de 11.2 GiB.
+
+  Falta la Fase 3: entrenar y comparar con el cerebro de 140 MB.
 - **Medidas contra copiar a las tablas:** el abandono de las tablas de 24/48 B (15 %, por defecto) es neutro a 20 MB. La pérdida auxiliar sobre la cabeza propia empeora (0.2: 1.354 / 1.601), así que queda en 0.
 - Las secciones 2 a 6 describen la base heredada de V6; las tablas, el léxico y el puente siguen igual.
 
@@ -49,7 +56,7 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~8.7 GB; los V2
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
 2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):
    - 1 B y 2 B: densas y exactas (`CountTable`, 256 y 65 536 filas × 256 conteos; la fila se divide a la mitad al pasar de `COUNT_LIMIT` = 65 536).
-   - 4 B: `Sparse20` (cubetas de 64 B con 20 pares, 2 vías); 7 B: `Sparse9` (32 B, 9 pares, 2 vías); 12/24/48 B y puente: `Sparse4` (16 B, 4 pares, 4 vías). Presupuestos en `SPARSE_BUDGET_MIB` (8.2 GiB en total con las tablas de palabras).
+   - 4 B: `Sparse20` (cubetas de 64 B con 20 pares, 2 vías); 7 B: `Sparse9` (32 B, 9 pares, 2 vías); 12/24/48 B y puente: `Sparse4` (16 B, 4 pares, 4 vías). Presupuestos en `SPARSE_BUDGET_MIB` (8.2 GiB en total con las tablas de palabras; 11.2 GiB en Logos-Cortex desde la Fase 2: puente y palP 2 GiB, 12 B 2 GiB, pal2 1.5 GiB).
    - Cada cubeta: huella `u16`, masa de escape `u16`, pares (byte, conteo `u16` en unidades de 1/16). Si un contexto no está, la componente es uniforme.
    - Admisión TinyLFU: contador de 4 bits por contexto (2 hashes, mínimo, envejecimiento por mitades). Un contexto nuevo solo sustituye al más débil del conjunto si se ha visto más veces de las que este suma.
    - Medido en 8.3 MB del corpus: 4 B tiene 170 000 contextos distintos, 12 B 4.2 M y 48 B 7.7 M; el 76–96 % de los de 12 B o más aparecen una sola vez. Las tablas densas V5 (32 768–65 536 filas) mezclaban decenas de contextos por fila.
