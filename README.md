@@ -36,7 +36,7 @@ Sin GPU: `.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetr
 
 - **Formato `LOGOS_C1`:** tablas, léxico, mezcla lineal y, si lo hay, el bloque del Córtex (pesos y estado de AdamW). Los cerebros V6 no se cargan.
 - **Línea base, solo tablas + mezcla `confianza`** (20 MB, semilla 1): **1.577 / 1.818 BPB** (total / respuestas); generación voraz: cierre 36 %, idioma 84 %, F1 0.054. En V6, con el estado HDC y el enjambre: 1.570 / 1.772. Sin el enjambre la CPU es 6 veces más rápida (~250 000 B/s con 8 lectores).
-- **Córtex:** ver [docs/DISENO_CORTEX.md](docs/DISENO_CORTEX.md#9-resultados).
+- **Córtex:** a 20 MB, 1.338–1.342 / 1.549–1.561 BPB. **A 235 MB, 1.122 / 1.365** (V6: 1.430 / 1.698), en 23 minutos con una RTX 3070. Las respuestas salen en el idioma correcto (91 %), pero solo un 34 % termina sola y todavía no responden a la pregunta. Detalles en [docs/DISENO_CORTEX.md](docs/DISENO_CORTEX.md#9-resultados).
 
 ## Código
 

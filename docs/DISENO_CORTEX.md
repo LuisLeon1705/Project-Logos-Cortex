@@ -216,3 +216,29 @@ Con GRU L = 3 en TF32, 235 MB serían ~16–24 min, frente a 33.8 de V6.
   - con pérdida auxiliar 0.2: 1.354 / 1.601, cierre 88 %, F1 0.034. **Peor**; la cabeza propia sola mejora mucho (5.6 → 2.1 BPB), pero el modelo completo pierde. Queda en 0.
 - Las respuestas son frases bien formadas y terminan, pero todavía no responden a la pregunta: «¿Cuántos minutos hay en 24 horas?» → «El número de teléfono del cliente.».
 
+### Calidad a 235 MB (una vuelta, semilla 1; 23.4 min, 28 800 pasos de AdamW)
+
+| Modelo | BPB total | BPB respuestas | Cierre | Idioma | F1 |
+|---|---:|---:|---:|---:|---:|
+| V6 en la GPU (HDC + enjambre) | 1.430 | 1.698 | 41 % | 84 % | 0.034 |
+| Mezcla lineal (mismo cerebro) | 1.463 | 1.740 | — | — | — |
+| **Córtex** | **1.122** | **1.365** | 34 % | 91 % | 0.076 |
+| Córtex a 20 MB (semilla 1) | 1.338 | 1.549 | 73 % | 92 % | 0.092 |
+
+- **−0.31 BPB en total y −0.33 en respuestas frente a V6**, y mejora en los 7 datasets:
+
+  | Dataset | BPB |
+  |---|---:|
+  | alpaca-es | 0.954 |
+  | alpaca-gpt4-es | 0.983 |
+  | oasst1 | 1.215 |
+  | rust-explicado | 2.138 |
+  | humaneval-rust | 1.901 |
+  | TinyStories (validación) | 0.864 |
+  | TinyStories (entrenamiento) | 0.819 |
+
+- Las tablas de 24 y 48 B se llenan (97–99.5 %). Quitárselas al Córtex cuesta ahora +0.042 (a 20 MB, +0.019), así que el abandono del 15 % sigue teniendo sentido.
+- Velocidad: ~185 000–191 000 B/s mientras entrena; 167 600 B/s de media contando los guardados.
+- **El cierre cae del 73–98 % al 34 %**: dos de cada tres respuestas llegan al límite de 400 bytes. Pasó lo mismo en V6 de 20 a 235 MB (50–56 % → 41 %). Las respuestas a las preguntas de código salen en prosa inglesa, no en Rust: TinyStories domina la mezcla.
+- Siguen sin responder a la pregunta: «¿Cuántos minutos hay en 24 horas?» → «La fuerza de 24 horas es el tiempo que tenemos…».
+

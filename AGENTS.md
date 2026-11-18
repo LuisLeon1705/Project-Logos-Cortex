@@ -6,6 +6,7 @@ El diseño, con las dimensiones de las matrices, la VRAM y la velocidad estimada
 - **Poda:** se quitaron el enjambre (`chaos_engine.rs`), el estado HDC, los nodos y la GPU densa de V6 (`gpu.rs`, `hybrid.rs`). `hdc_memory.rs` pasó a ser `src/memory.rs`: tablas, léxico, puente, estado del flujo, mezcla lineal y checkpoint `LOGOS_C1`.
 - **El Córtex está implementado:** `src/cortex.rs`, `src/cortex_gpu.rs`, `src/cortex_kernels.cu` y `src/cortex_train.rs`; se entrena con `logos entrenar --cortex`, binario con la feature `gpu`.
 - **Resultados a 20 MB:** solo tablas, 1.577 / 1.818 BPB; Córtex, **1.338–1.342 / 1.549–1.561**. Cierre 73–98 % (antes 36 %), idioma 92 % (antes 84 %), F1 0.056–0.092 (antes 0.054). ~180 000 B/s.
+- **Resultados a 235 MB (semilla 1, 23.4 min):** Córtex **1.122 / 1.365** frente a 1.430 / 1.698 de V6 y 1.463 / 1.740 de la mezcla lineal en el mismo cerebro; idioma 91 %, F1 0.076. Pero el **cierre cae al 34 %** (a 20 MB era 73–98 %), y las respuestas a preguntas de código salen en prosa. Cerebro: `checkpoints/logos_brain.bin`; evaluación: `checkpoints/evaluacion_cortex_235mb.txt`.
 - **Medidas contra copiar a las tablas:** el abandono de las tablas de 24/48 B (15 %, por defecto) es neutro a 20 MB. La pérdida auxiliar sobre la cabeza propia empeora (0.2: 1.354 / 1.601), así que queda en 0.
 - Las secciones 2 a 6 describen la base heredada de V6; las tablas, el léxico y el puente siguen igual.
 
