@@ -287,6 +287,7 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
         let mut source = SampleSource::open(&spec.nombre, &path, spec.formato)
             .with_context(|| format!("al abrir el dataset {}", spec.nombre))?;
         source.max_epochs = spec.max_vueltas;
+        source.max_train_bytes = spec.max_mb.map(|mb| (mb * 1e6) as u64);
         match source.known_len() {
             Some(n) => println!("{} muestras", n),
             None => println!("lectura en streaming"),
@@ -523,6 +524,25 @@ fn cmd_estado(cli: &Cli) -> Result<()> {
             "  {:<20} [{:<7}] {:<13} {:>7} muestras leídas  ({}/{})",
             spec.nombre, spec.grupo, state, consumed, spec.repo, spec.archivo
         );
+    }
+    if cli.detalles {
+        // Bytes de entrenamiento que da cada dataset en una sesión (con max_vueltas y max_mb),
+        // tal como los entrega el lector (muestras válidas, sin las reservadas).
+        println!("
+BYTES DE ENTRENAMIENTO POR SESIÓN (con max_vueltas y max_mb)");
+        let sources = open_sources(cli)?;
+        let mut total = 0.0f64;
+        for ws in &sources {
+            let mb = ws.source.remaining_training_bytes().map(|b| b as f64 / 1e6);
+            total += mb.unwrap_or(0.0);
+            println!(
+                "  {:<20} peso {} | {}",
+                ws.source.name,
+                ws.weight,
+                mb.map_or("sin límite".to_string(), |m| format!("{:.1} MB", m))
+            );
+        }
+        println!("  total con límite: {:.1} MB", total);
     }
     Ok(())
 }

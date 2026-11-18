@@ -60,11 +60,18 @@ pub const T_WQ: usize = 9;
 /// table, 8.2 GiB. At 235 MB with the earlier 4 GiB split (256, 1024, 896, 768, 512, 512)
 /// 24 B and 48 B were 100 % full, the bridge 98 % and 12 B 79 %, while 4 B used 19 % and
 /// 7 B 27 %: the memory moved from the short orders to the long ones.
-pub const SPARSE_BUDGET_MIB: [usize; 6] = [128, 512, 1536, 1536, 1536, 1024];
+/// Logos-Cortex, for 600-800 MB of dialogue (11.2 GiB in total): the bridge 1 -> 2 GiB (77.5 %
+/// full at 235 MB with 89 MB of chat; it only learns from answers) and 12 B 1.5 -> 2 GiB (54 %
+/// at 235 MB; found in 60-90 % of held-out bytes). 24 and 48 B stay: they are full, but a
+/// 48-byte context appears in only ~5 % of held-out bytes and hiding them from the cortex
+/// costs +0.04 BPB. Brains keep the sizes they were saved with (`read_from`).
+pub const SPARSE_BUDGET_MIB: [usize; 6] = [128, 512, 2048, 1536, 1536, 2048];
 
 /// Memory of the two word tables, in MiB: last two words (`w2`) and last word + the prompt's
 /// rarest word (`wq`). They are stored in an optional block at the end of the checkpoint.
-pub const WORD_BUDGET_MIB: [usize; 2] = [1024, 1024];
+/// Logos-Cortex: `w2` 1 -> 1.5 GiB and `wq` 1 -> 2 GiB (92 % and 90 % full at 235 MB; `wq`
+/// carries the question into the answer).
+pub const WORD_BUDGET_MIB: [usize; 2] = [1536, 2048];
 
 // -------------------------------------------------------------------------------------------
 // Dense tables (orders 1 and 2)

@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 pub const HOLDOUT_EVERY: u64 = 50;
 
 /// Longitud máxima (bytes) de la pregunta de una muestra conversacional.
-const MAX_PROMPT_BYTES: usize = 600;
+const MAX_PROMPT_BYTES: usize = 1000;
 /// Longitud máxima (bytes) de la respuesta de una muestra conversacional.
-const MAX_ANSWER_BYTES: usize = 2000;
+const MAX_ANSWER_BYTES: usize = 4000;
 /// Longitud máxima (bytes) de una muestra de texto plano.
 const MAX_TEXT_BYTES: usize = 6000;
 
@@ -51,6 +51,10 @@ pub enum Formato {
     Texto,
     /// JSONL con un campo `text`, `story` o `content` por línea.
     JsonlTexto,
+    /// JSONL con un registro de instrucciones por línea: ShareGPT (`conversations`),
+    /// `instruction`/`input`/`output`, `instruction`/`context`/`response` (Dolly) o
+    /// `problem`/`solution` (Magicoder). Se usa el primer par pregunta-respuesta de cada línea.
+    InstruccionesJsonl,
 }
 
 impl Formato {
@@ -95,6 +99,10 @@ pub struct DatasetSpec {
     /// two (same contexts found, only the counts doubled: the model got overconfident).
     #[serde(default = "default_vueltas")]
     pub max_vueltas: u64,
+    /// Bytes de entrenamiento máximos por sesión, en MB (para tomar solo un tramo de un
+    /// dataset grande). Sin límite si no se indica.
+    #[serde(default)]
+    pub max_mb: Option<f64>,
 }
 
 fn default_vueltas() -> u64 {
@@ -262,6 +270,12 @@ struct InstructionRecord {
     input: Option<String>,
     output: Option<String>,
     conversations: Option<Vec<ShareGptTurn>>,
+    /// Dolly: `context` es la entrada y `response` la salida.
+    context: Option<String>,
+    response: Option<String>,
+    /// Magicoder OSS-Instruct: `problem` y `solution`.
+    problem: Option<String>,
+    solution: Option<String>,
 }
 
 /// Convierte un registro de `instrucciones_json` en cero o más muestras.
@@ -288,9 +302,9 @@ fn instruction_record_samples(rec: InstructionRecord, out: &mut Vec<String>) {
         return;
     }
 
-    let instr = rec.instruction.unwrap_or_default();
-    let input = rec.input.unwrap_or_default();
-    let output = rec.output.unwrap_or_default();
+    let instr = rec.instruction.or(rec.problem).unwrap_or_default();
+    let input = rec.input.or(rec.context).unwrap_or_default();
+    let output = rec.output.or(rec.response).or(rec.solution).unwrap_or_default();
 
     // 2. OpenAssistant (h2oai): `<human>: ... <bot>: ... <human>: ...`
     if instr.trim().is_empty() && output.trim().is_empty() && input.contains("<bot>:") {
@@ -350,6 +364,12 @@ fn jsonl_line_sample(line: &str, formato: Formato) -> Option<String> {
         Formato::JsonlTexto => {
             let rec: TextRecord = serde_json::from_str(line).ok()?;
             format_text(&rec.text.or(rec.story).or(rec.content)?)
+        }
+        Formato::InstruccionesJsonl => {
+            let rec: InstructionRecord = serde_json::from_str(line).ok()?;
+            let mut out = Vec::new();
+            instruction_record_samples(rec, &mut out);
+            out.into_iter().next()
         }
         _ => None,
     }
@@ -428,6 +448,8 @@ pub struct SampleSource {
     pass_bytes: u64,
     /// Bytes de entrenamiento entregados en esta sesión.
     pub session_bytes: u64,
+    /// Límite de bytes de entrenamiento por sesión (`max_mb` de `datasets.json`).
+    pub max_train_bytes: Option<u64>,
 }
 
 impl SampleSource {
@@ -458,6 +480,7 @@ impl SampleSource {
             max_epochs: 0,
             pass_bytes,
             session_bytes: 0,
+            max_train_bytes: None,
         })
     }
 
@@ -491,8 +514,9 @@ impl SampleSource {
     /// Bytes de entrenamiento que le quedan por dar en sus vueltas permitidas (sin las
     /// muestras reservadas), o `None` si no tiene límite de vueltas.
     pub fn remaining_training_bytes(&self) -> Option<u64> {
+        let cap_left = self.max_train_bytes.map(|c| c.saturating_sub(self.session_bytes));
         if self.max_epochs == 0 {
-            return None;
+            return cap_left;
         }
         let done_in_pass = match self.known_len() {
             Some(len) if len > 0 => self.ordinal as f64 / len as f64,
@@ -500,12 +524,14 @@ impl SampleSource {
         };
         let passes_left = (self.max_epochs as f64 - self.epochs as f64 - done_in_pass).max(0.0);
         let train_share = 1.0 - 1.0 / HOLDOUT_EVERY as f64;
-        Some((passes_left * self.pass_bytes as f64 * train_share) as u64)
+        let by_passes = (passes_left * self.pass_bytes as f64 * train_share) as u64;
+        Some(cap_left.map_or(by_passes, |c| c.min(by_passes)))
     }
 
-    /// `true` cuando ya se dieron todas las vueltas permitidas para entrenar.
+    /// `true` cuando ya se dieron todas las vueltas permitidas para entrenar, o los bytes de
+    /// `max_mb` de esta sesión.
     pub fn exhausted(&self) -> bool {
-        self.max_epochs > 0 && self.epochs >= self.max_epochs
+        (self.max_epochs > 0 && self.epochs >= self.max_epochs) || self.max_train_bytes.is_some_and(|c| self.session_bytes >= c)
     }
 
     /// Siguiente muestra de entrenamiento (salta las reservadas para evaluación), o `None`
@@ -570,7 +596,7 @@ fn read_stream_sample(reader: &mut BufReader<File>, formato: Formato) -> Result<
         let trimmed = line.trim();
 
         match formato {
-            Formato::HumanevalJsonl | Formato::JsonlTexto => {
+            Formato::HumanevalJsonl | Formato::JsonlTexto | Formato::InstruccionesJsonl => {
                 if at_eof {
                     return Ok(None);
                 }
@@ -620,6 +646,17 @@ mod tests {
     fn duplicates_are_removed_in_order() {
         let v = vec!["a".to_string(), "b".to_string(), "a".to_string(), "c".to_string()];
         assert_eq!(dedup_samples(v), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn instruction_jsonl_lines_become_pairs() {
+        let f = Formato::InstruccionesJsonl;
+        let dolly = r#"{"instruction":"What is X?","context":"X is a letter.","response":"A letter.","category":"qa"}"#;
+        assert_eq!(jsonl_line_sample(dolly, f).as_deref(), Some("P: What is X? X is a letter. R: A letter.\u{3}"));
+        let magic = r#"{"problem":"Write add","solution":"fn add(a: i32, b: i32) -> i32 { a + b }","lang":"rust"}"#;
+        assert!(jsonl_line_sample(magic, f).unwrap().starts_with("P: Write add R: fn add"));
+        let orca = r#"{"conversations":[{"from":"system","value":"Be nice."},{"from":"human","value":"Hi?"},{"from":"gpt","value":"Hello."}]}"#;
+        assert_eq!(jsonl_line_sample(orca, f).as_deref(), Some("P: Hi? R: Hello.\u{3}"));
     }
 
     #[test]

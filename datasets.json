@@ -1,5 +1,5 @@
 {
-  "_ayuda": "Lista de datasets de Hugging Face que usa Project-Logos. Para añadir uno nuevo copia un bloque y cambia repo/archivo/formato. 'activo': false lo excluye de descargar y entrenar. 'peso' = cuántas muestras aporta en cada ronda de mezcla. 'max_vueltas' = cuántas veces como máximo se recorre el archivo al entrenar (por defecto 1: una segunda vuelta empeora la evaluación; 0 = sin límite). Formatos: instrucciones_json (JSON con instruction/input/output, conversations de ShareGPT o input con <human>:/<bot>:), explicacion_codigo_json (instruction=tema, input=código, output=explicación), humaneval_jsonl (prompt/declaration/canonical_solution), cuentos_endoftext (texto separado por <|endoftext|>), texto (párrafos separados por línea en blanco), jsonl_texto (JSONL con campo text/story/content).",
+  "_ayuda": "Lista de datasets de Hugging Face que usa Project-Logos. Para añadir uno nuevo copia un bloque y cambia repo/archivo/formato. 'activo': false lo excluye de descargar y entrenar. 'peso' = cuántas muestras aporta en cada ronda de mezcla. 'max_vueltas' = cuántas veces como máximo se recorre el archivo al entrenar (por defecto 1: una segunda vuelta empeora la evaluación; 0 = sin límite). Formatos: instrucciones_json (JSON con instruction/input/output, conversations de ShareGPT o input con <human>:/<bot>:), explicacion_codigo_json (instruction=tema, input=código, output=explicación), humaneval_jsonl (prompt/declaration/canonical_solution), cuentos_endoftext (texto separado por <|endoftext|>), texto (párrafos separados por línea en blanco), jsonl_texto (JSONL con campo text/story/content), instrucciones_jsonl (JSONL con un registro por línea: conversations de ShareGPT, instruction/input/output, instruction/context/response de Dolly o problem/solution de Magicoder). 'max_mb' = bytes de entrenamiento máximos por sesión, en MB (para tomar solo un tramo de un dataset grande).",
   "datasets": [
     {
       "nombre": "alpaca-es",
@@ -30,6 +30,57 @@
       "activo": true,
       "peso": 1,
       "tamano_mb": 92
+    },
+    {
+      "nombre": "evol-instruct-es",
+      "repo": "FreedomIntelligence/evol-instruct-spanish",
+      "archivo": "evol-instruct-spanish.json",
+      "formato": "instrucciones_json",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 2,
+      "tamano_mb": 160
+    },
+    {
+      "nombre": "sharegpt-es",
+      "repo": "FreedomIntelligence/sharegpt-spanish",
+      "archivo": "sharegpt-spanish.json",
+      "formato": "instrucciones_json",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 33
+    },
+    {
+      "nombre": "dolly-en",
+      "repo": "databricks/databricks-dolly-15k",
+      "archivo": "databricks-dolly-15k.jsonl",
+      "formato": "instrucciones_jsonl",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 13
+    },
+    {
+      "nombre": "slimorca-en",
+      "repo": "Open-Orca/SlimOrca",
+      "archivo": "oo-labeled_correct.gpt4.sharegpt.jsonl",
+      "formato": "instrucciones_jsonl",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 986,
+      "max_mb": 250
+    },
+    {
+      "nombre": "magicoder-oss",
+      "repo": "ise-uiuc/Magicoder-OSS-Instruct-75K",
+      "archivo": "data-oss_instruct-decontaminated.jsonl",
+      "formato": "instrucciones_jsonl",
+      "grupo": "codigo",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 203
     },
     {
       "nombre": "rust-explicado",
@@ -69,7 +120,8 @@
       "grupo": "cuentos",
       "activo": true,
       "peso": 1,
-      "tamano_mb": 2228
+      "tamano_mb": 2228,
+      "max_mb": 60
     }
   ]
 }

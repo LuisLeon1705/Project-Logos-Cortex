@@ -8,7 +8,7 @@ Continuación de Project-Logos en **Rust (edición 2024)**: aprende a leer y esc
 
 Dos partes que aprenden a la vez:
 
-1. **Tablas de contexto en la CPU** (8.2 GiB): qué byte sigue a los últimos 1, 2, 4, 7, 12, 24 y 48 bytes, a las dos palabras anteriores, a la palabra más rara de la pregunta y a cada palabra de la pregunta (puente). Aprenden por **conteo exacto**.
+1. **Tablas de contexto en la CPU** (11.2 GiB en los cerebros nuevos; 8.2 en los anteriores): qué byte sigue a los últimos 1, 2, 4, 7, 12, 24 y 48 bytes, a las dos palabras anteriores, a la palabra más rara de la pregunta y a cada palabra de la pregunta (puente). Aprenden por **conteo exacto**.
 2. **Córtex Latente en la GPU:** 3 capas GRU de 512 con conexiones residuales y LayerNorm (5.26 M parámetros). En cada paso lee el byte anterior y un resumen de lo que predicen las tablas, y combina su propia salida con las distribuciones de las tablas mediante compuertas aprendidas. Se entrena por **BPTT truncado** (64 pasos) con AdamW; es el único sitio del proyecto con retropropagación.
 
 ## Documentación
@@ -54,6 +54,6 @@ Sin GPU: `.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetr
 ## Requisitos
 
 - Rust ≥ 1.85 (edición 2024).
-- **~10 GB de RAM** para entrenar o conversar (las tablas ocupan 8.2 GiB).
-- Disco: ~2.4 GB para los datasets, más **~18 GB** para el cerebro (8.7 GB, más otro tanto temporal al guardar).
+- **~14 GB de RAM** para entrenar o conversar (las tablas ocupan 11.2 GiB; 8.2 en los cerebros anteriores).
+- Disco: ~3.8 GB para los datasets, más **~24 GB** para el cerebro (~12 GB, más otro tanto temporal al guardar).
 - **Córtex:** GPU NVIDIA con CUDA 12–13 (probado en una RTX 3070 de 8 GB; usa ~1 GB de VRAM).
