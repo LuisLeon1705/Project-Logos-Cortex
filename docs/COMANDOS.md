@@ -6,11 +6,11 @@ Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyec
 
 ## 1. Receta para entrenar el cerebro completo (lo de mañana)
 
-**Con el Córtex (GPU NVIDIA):** doble clic en `entrenar_cortex_235mb.bat`. Compila con la feature `gpu`, entrena el Córtex Latente en la GPU y las tablas en la CPU, y deja la evaluación en `checkpoints\evaluacion_cortex_235mb.txt`. Equivale a:
+**Con el Córtex (GPU NVIDIA):** doble clic en `entrenar_cortex_140mb.bat`. Compila con la feature `gpu`, entrena con 140 MB el Córtex Latente en la GPU y las tablas en la CPU, y deja la evaluación en `checkpoints\evaluacion_cortex_140mb.txt`. Son 140 MB y no 235 porque los datasets de chat dan una sola vuelta (89 MB): con 235, TinyStories ocupa dos tercios de la mezcla y solo el 34 % de las respuestas termina sola; con 140, el 97 %, con el mismo BPB en respuestas (ver DISENO_CORTEX.md, sección 9). Unos 15 minutos con una RTX 3070. Equivale a:
 
 ```powershell
 cargo build --release --features gpu --target-dir target-gpu
-.\target-gpu\release\logos.exe entrenar --cortex --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
+.\target-gpu\release\logos.exe entrenar --cortex --desde-cero --bytes 140000000 --semilla 1 --telemetria 20000000
 .\target-gpu\release\logos.exe evaluar --semilla 1
 ```
 
