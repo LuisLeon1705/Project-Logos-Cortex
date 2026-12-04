@@ -28,6 +28,10 @@ pub struct CortexOptions {
     pub streams: usize,
     pub micro: usize,
     pub window: usize,
+    /// Number of GRU layers when creating a new `CRT3` cortex (`--capas`).
+    pub layers: usize,
+    /// Hidden dimension when creating a new `CRT3` cortex (`--dim`).
+    pub dim: usize,
     pub hyper: Hyper,
     /// Probability of hiding the 24 and 48-byte contexts from the cortex at a step.
     pub table_dropout: f32,
@@ -47,7 +51,22 @@ pub struct CortexOptions {
 
 impl Default for CortexOptions {
     fn default() -> Self {
-        Self { streams: 512, micro: 128, window: 64, hyper: Hyper::default(), table_dropout: 0.15, warmup: 200, seed: 1, tf32: true, q_layers: 1, answer_weight: 1.0, answer_span: 64, prompt_weight: 0.25 }
+        Self {
+            streams: 512,
+            micro: 128,
+            window: 64,
+            layers: Dims::DEFAULT.l,
+            dim: Dims::DEFAULT.d,
+            hyper: Hyper::default(),
+            table_dropout: 0.15,
+            warmup: 200,
+            seed: 1,
+            tf32: true,
+            q_layers: 1,
+            answer_weight: 1.0,
+            answer_span: 64,
+            prompt_weight: 0.25,
+        }
     }
 }
 
@@ -63,24 +82,26 @@ fn alloc_pinned_filled<T: DeviceRepr + ValidAsZeroBits + Copy>(ctx: &Arc<CudaCon
 
 /// Inputs of one window for all streams in CUDA page-locked host memory, laid out micro-batch
 /// by micro-batch and time-major inside each one (`row = mb * (micro * window) + t * micro + j`).
+/// `logp` is packed as IEEE-754 `f16` (`u16`) to halve pinned host RAM and PCIe transfer time.
 struct HostWindow {
     in_byte: PinnedHostSlice<i32>,
     target: PinnedHostSlice<i32>,
     flags: PinnedHostSlice<i32>,
     feat: PinnedHostSlice<f32>,
-    logp: PinnedHostSlice<f32>,
+    logp: PinnedHostSlice<u16>,
     weight: PinnedHostSlice<f32>,
     bytes: u64,
 }
 
 impl HostWindow {
     fn new(ctx: &Arc<CudaContext>, rows: usize, f: usize) -> Result<Self> {
+        let uniform_f16 = cortex::f32_to_f16(-(BYTE_VOCAB as f32).ln());
         Ok(Self {
             in_byte: alloc_pinned_filled(ctx, rows, 0)?,
             target: alloc_pinned_filled(ctx, rows, 0)?,
             flags: alloc_pinned_filled(ctx, rows, 0)?,
             feat: alloc_pinned_filled(ctx, rows * f, 0.0)?,
-            logp: alloc_pinned_filled(ctx, rows * K_TABLES * BYTE_VOCAB, 0.0)?,
+            logp: alloc_pinned_filled(ctx, rows * K_TABLES * BYTE_VOCAB, uniform_f16)?,
             weight: alloc_pinned_filled(ctx, rows, 1.0)?,
             bytes: 0,
         })
@@ -94,8 +115,8 @@ unsafe impl<T> Send for SyncPtr<T> {}
 unsafe impl<T> Sync for SyncPtr<T> {}
 
 /// Reads `window` bytes of every stream into `w` (skips the legacy linear mixer, which
-/// `--cortex` does not use).
-fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, step0: u64) -> Result<()> {
+/// `--cortex` does not use). Packs `logp` into IEEE-754 `f16` (`u16`).
+fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, feat_v3: bool, step0: u64) -> Result<()> {
     let (micro, window, f) = (opts.micro, opts.window, dims.f);
     let kv = K_TABLES * BYTE_VOCAB;
     let ptrs = (
@@ -135,10 +156,10 @@ fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: 
                 };
                 let pre_history = mem.history;
                 let mut scores = mem.component_scores(&mem.history);
-                if opts.table_dropout > 0.0 && cortex::coin(opts.seed, s as u64, step0 + t as u64, opts.table_dropout) {
+                if mem.tables_active && opts.table_dropout > 0.0 && cortex::coin(opts.seed, s as u64, step0 + t as u64, opts.table_dropout) {
                     cortex::drop_long_contexts(&mut scores, mem.in_response_segment);
                 }
-                let (prev, flags) = cortex::step_inputs(&scores, mem, feat, logp);
+                let (prev, flags) = cortex::step_inputs_f16(&scores, mem, feat, logp, feat_v3);
                 *inb = prev as i32;
                 *tgt = byte as i32;
                 *fl = flags;
@@ -167,7 +188,7 @@ fn merge(base: &mut Memory, readers: &mut [Memory]) {
         logs.push(r.table_log.take().unwrap_or_default());
         r.tables = None;
     }
-    {
+    if base.tables_active {
         let refs: Vec<&TableLog> = logs.iter().collect();
         base.tables_mut().apply_logs(&refs);
     }
@@ -192,9 +213,23 @@ impl LogosTrainer {
     pub fn train_cortex(&mut self, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, opts: CortexOptions) -> Result<()> {
         anyhow::ensure!(opts.streams % opts.micro == 0, "--flujos debe ser múltiplo de --micro");
         self.memory.learning_enabled = true;
-        let cortex = self.cortex.take().unwrap_or_else(|| Cortex::new(Dims { q: opts.q_layers.clamp(1, Dims::DEFAULT.l), ..Dims::DEFAULT }, opts.seed));
+        let tables_active = self.memory.tables_active;
+        let cortex = self.cortex.take().unwrap_or_else(|| {
+            let l = opts.layers.max(1);
+            let d = opts.dim.max(16);
+            let q = opts.q_layers.clamp(1, l);
+            let mut c = Cortex::new(Dims { d, l, q, ..Dims::DEFAULT }, opts.seed);
+            if !tables_active {
+                c.arch_flags |= cortex::CRT3_FLAG_PURE_CORTEX;
+            }
+            c
+        });
         let dims = cortex.dims();
+        let feat_v3 = cortex.uses_feat_v3();
         let mut gpu = GpuCortex::new(&cortex, opts.streams, opts.micro, opts.window, opts.hyper, opts.tf32)?;
+        let (cc_maj, cc_min) = gpu.compute_cap;
+        let vram_gib = gpu.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let tables_mib = self.memory.tables().approx_bytes() as f64 / (1024.0 * 1024.0);
         self.cortex = Some(cortex);
         let rows = opts.streams * opts.window;
         let n_mb = opts.streams / opts.micro;
@@ -213,12 +248,27 @@ impl LogosTrainer {
 
         println!("==========================================================================================");
         println!(
-            "  LOGOS-CORTEX :: ENTRENAMIENTO DEL CÓRTEX ({} capas GRU x {}, q en {} | {} flujos x {} pasos | micro-lotes de {} | {})",
-            dims.l, dims.d, dims.q, opts.streams, opts.window, opts.micro, if opts.tf32 { "TF32" } else { "FP32" }
+            "  LOGOS-CORTEX :: ENTRENAMIENTO {} ({} capas GRU x {}, q en {} | {} flujos x {} pasos | micro-lotes de {} | {})",
+            if feat_v3 { "CRT3" } else { "CRT2" },
+            dims.l,
+            dims.d,
+            dims.q,
+            opts.streams,
+            opts.window,
+            opts.micro,
+            if opts.tf32 && cc_maj >= 8 { "TF32" } else { "FP32" }
         );
         println!(
-            "  {} parámetros | lr {} | aux {} | abandono de tablas 24/48 B {:.0} % | Ctrl+C guarda y sale",
+            "  {} parámetros | GPU sm_{}{} (VRAM est. {:.2} GiB, logp f16) | tablas {} | lr {} | aux {} | abandono {:.0}%",
             self.cortex.as_ref().map_or(0, |c| c.layout.total),
+            cc_maj,
+            cc_min,
+            vram_gib,
+            if tables_active {
+                format!("{:.0} MiB", tables_mib)
+            } else {
+                "modo Córtex puro (0 MiB activas)".to_string()
+            },
             opts.hyper.lr,
             opts.hyper.aux_weight,
             100.0 * opts.table_dropout
@@ -260,7 +310,7 @@ impl LogosTrainer {
         // First window.
         data_left &= refill(&mut carry, sources, &mut handed_out, start.elapsed())?;
         let t0 = Instant::now();
-        produce(&mut readers, &carry, &mut cur, &opts, dims, 0)?;
+        produce(&mut readers, &carry, &mut cur, &opts, dims, feat_v3, 0)?;
         for c in carry.iter_mut() {
             let k = opts.window.min(c.len());
             c.drain(..k);
@@ -292,7 +342,7 @@ impl LogosTrainer {
                     let next = &mut next;
                     Some(scope.spawn(move || -> Result<f64> {
                         let t = Instant::now();
-                        produce(readers, carry, next, &opts, dims, step0)?;
+                        produce(readers, carry, next, &opts, dims, feat_v3, step0)?;
                         Ok(t.elapsed().as_secs_f64())
                     }))
                 } else {

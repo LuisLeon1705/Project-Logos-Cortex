@@ -73,7 +73,7 @@ fn walk(base: &Memory, cx: &Cortex, question: &str, answer: &str, drop_q_tables:
         if drop_q_tables && in_answer {
             drop_question_tables(&mut scores);
         }
-        let (prev, flags) = crate::cortex::step_inputs(&scores, &mem, &mut feat, &mut logp);
+        let (prev, flags) = crate::cortex::step_inputs_for(&scores, &mem, &mut feat, &mut logp, cx.uses_feat_v3());
         let (logits, _) = cx.step_diag_with_scratch(&mut st, prev, &feat, &logp, flags, &mut scratch);
         let mut gates = [0.0f32; K_TABLES];
         for (dst, &src) in gates.iter_mut().zip(scratch.gates.iter()) {

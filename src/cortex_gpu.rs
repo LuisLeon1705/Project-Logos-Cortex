@@ -46,7 +46,8 @@ pub struct Batch<'a> {
     pub target: &'a [i32],
     pub flags: &'a [i32],
     pub feat: &'a [f32],
-    pub logp: &'a [f32],
+    /// Table log-probabilities packed as IEEE-754 `f16` (`u16`), halving PCIe H2D traffic.
+    pub logp: &'a [u16],
     /// Loss weight of each row (1 = normal).
     pub weight: &'a [f32],
 }
@@ -104,6 +105,8 @@ pub struct GpuCortex {
     pub btot: usize,
     pub hyper: Hyper,
     pub step_count: u64,
+    /// CUDA compute capability `(major, minor)` of the active GPU (e.g. `(8, 6)` RTX 3070, `(8, 9)` L4).
+    pub compute_cap: (i32, i32),
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     f: Funcs,
@@ -116,7 +119,7 @@ pub struct GpuCortex {
     tgt: CudaSlice<i32>,
     flags: CudaSlice<i32>,
     feat: CudaSlice<f32>,
-    logp: CudaSlice<f32>,
+    logp: CudaSlice<u16>,
     wt: CudaSlice<f32>,
     // Forward.
     x: CudaSlice<f32>,
@@ -210,6 +213,7 @@ impl GpuCortex {
     pub fn new(cortex: &Cortex, btot: usize, bm: usize, t: usize, hyper: Hyper, tf32: bool) -> Result<Self> {
         ensure!(btot % bm == 0, "los flujos ({btot}) deben ser múltiplo del micro-lote ({bm})");
         let dims = cortex.dims();
+        ensure!(dims.k <= 32, "demasiadas tablas para el kernel CUDA ({})", dims.k);
         let layout = cortex.layout.clone();
         let Dims { d, l, f, k, .. } = dims;
         let (g, xd) = (dims.g(), dims.x());
@@ -273,6 +277,7 @@ impl GpuCortex {
             btot,
             hyper,
             step_count: cortex.adam_step,
+            compute_cap: (major, minor),
             params: stream.clone_htod(&cortex.params)?,
             grads: z(layout.total)?,
             m1: stream.clone_htod(&cortex.adam_m)?,
@@ -281,7 +286,7 @@ impl GpuCortex {
             tgt: stream.alloc_zeros::<i32>(n)?,
             flags: stream.alloc_zeros::<i32>(n)?,
             feat: z(n * f)?,
-            logp: z(n * k * V)?,
+            logp: stream.alloc_zeros::<u16>(n * k * V)?,
             wt: z(n)?,
             x: z(n * xd)?,
             ya: z(n * d)?,
@@ -321,6 +326,29 @@ impl GpuCortex {
     /// Underlying CUDA context (for allocating page-locked host staging buffers).
     pub fn context(&self) -> &Arc<CudaContext> {
         self.stream.context()
+    }
+
+    /// Total GPU VRAM allocated by `GpuCortex` tensors, in bytes (excluding cuBLAS workspace).
+    pub fn vram_bytes(&self) -> usize {
+        let Dims { d, l, f, k, .. } = self.dims;
+        let (g, xd) = (self.dims.g(), self.dims.x());
+        let n = self.bm * self.t;
+        let f32_elems = 4 * self.layout.total
+            + n * f
+            + n
+            + n * xd * 2
+            + n * d * 11
+            + l * (7 * n * d + n)
+            + n * 3
+            + n * V
+            + n * k
+            + n * g * 2
+            + self.bm * (d * 2 + g)
+            + l * self.btot * d
+            + self.btot * (d + 1);
+        let i32_elems = 3 * n;
+        let u16_elems = n * k * V;
+        f32_elems * 4 + i32_elems * 4 + u16_elems * 2 + 5 * 8
     }
 
     /// Forward + loss + backward of micro-batch `mb` (streams `mb*bm ..`); leaves the gradient
@@ -532,7 +560,8 @@ mod tests {
     use crate::cortex::{CortexState, FLAG_PROMPT, FLAG_RESET, FLAG_RESP, K_TABLES};
 
     /// A small random batch: `b` streams x `t` steps, a sample boundary, prompt and answer steps.
-    fn toy_batch(dims: Dims, b: usize, t: usize, seed: u64) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>) {
+    /// `logp` is packed as IEEE-754 `f16` (`u16`), matching the production PCIe transfer path.
+    fn toy_batch(dims: Dims, b: usize, t: usize, seed: u64) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<u16>) {
         let mut z = seed;
         let mut next = || {
             z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -544,7 +573,7 @@ mod tests {
         let n = b * t;
         let (mut inb, mut tgt, mut flags) = (vec![0i32; n], vec![0i32; n], vec![0i32; n]);
         let mut feat = vec![0.0f32; n * dims.f];
-        let mut logp = vec![0.0f32; n * dims.k * V];
+        let mut logp = vec![0u16; n * dims.k * V];
         for ts in 0..t {
             for j in 0..b {
                 let r = ts * b + j;
@@ -565,7 +594,7 @@ mod tests {
                     let m = raw.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
                     let lse = m + raw.iter().map(|v| (v - m).exp()).sum::<f32>().ln();
                     for (bb, v) in raw.iter().enumerate() {
-                        logp[(r * dims.k + kk) * V + bb] = v - lse;
+                        logp[(r * dims.k + kk) * V + bb] = crate::cortex::f32_to_f16(v - lse);
                     }
                 }
             }
@@ -574,16 +603,19 @@ mod tests {
     }
 
     /// Mean cross-entropy (nats) of the CPU forward over the toy batch, starting from zero state.
-    fn cpu_loss(c: &Cortex, b: usize, t: usize, data: &(Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>)) -> f64 {
+    fn cpu_loss(c: &Cortex, b: usize, t: usize, data: &(Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<u16>)) -> f64 {
         let dims = c.dims();
-        let (inb, tgt, flags, feat, logp) = data;
+        let (inb, tgt, flags, feat, logp_f16) = data;
+        let mut lp = vec![0.0f32; dims.k * V];
         let mut total = 0.0f64;
         for j in 0..b {
             let mut st = CortexState::new(dims);
             for ts in 0..t {
                 let r = ts * b + j;
-                let lp = &logp[r * dims.k * V..(r + 1) * dims.k * V];
-                let out = c.step(&mut st, inb[r] as u8, &feat[r * dims.f..(r + 1) * dims.f], lp, flags[r]);
+                for (o, &h) in lp.iter_mut().zip(&logp_f16[r * dims.k * V..(r + 1) * dims.k * V]) {
+                    *o = crate::cortex::f16_to_f32(h);
+                }
+                let out = c.step(&mut st, inb[r] as u8, &feat[r * dims.f..(r + 1) * dims.f], &lp, flags[r]);
                 let m = out.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v)) as f64;
                 let lse = m + out.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln();
                 total += lse - out[tgt[r] as usize] as f64;
@@ -687,6 +719,75 @@ mod tests {
         assert_eq!(after.params, c.params, "NaN gradient corrupted parameters");
         assert!(after.adam_m.iter().all(|v| v.is_finite() && *v == 0.0));
         assert!(after.adam_v.iter().all(|v| v.is_finite() && *v == 0.0));
+        Ok(())
+    }
+
+    /// Scaled 4-layer `CRT3` with `FLAG_MEMORY` + `f16` `logp` transfer: GPU loss and analytical
+    /// gradients must match CPU forward and central finite differences across every layer.
+    #[test]
+    fn crt3_scaled_multilayer_f16_gradient_matches_finite_differences() -> Result<()> {
+        let dims = Dims { d: 24, l: 4, e: 16, f: 64, k: K_TABLES, q: 1 };
+        let (b, t) = (4, 10);
+        let mut c = Cortex::new(dims, 29);
+        assert!(c.uses_feat_v3());
+        let lay = c.layout.clone();
+        let mut z = 13u64;
+        for i in 0..lay.total {
+            z = z.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((z >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
+            if (lay.w_q..lay.w_q + dims.q * dims.d * dims.d).contains(&i)
+                || (lay.w_out..lay.w_out + V * dims.d).contains(&i)
+                || (lay.w_g..lay.w_g + dims.k * dims.d).contains(&i)
+            {
+                c.params[i] = 0.25 * u;
+            }
+        }
+        let mut data = toy_batch(dims, b, t, 177);
+        // Mark the opening steps of each stream with `FLAG_MEMORY` (`[MEMORIA]` block) too.
+        for j in 0..b {
+            data.2[j] = FLAG_VALID | FLAG_RESET | crate::cortex::FLAG_MEMORY;
+            data.2[b + j] = FLAG_VALID | crate::cortex::FLAG_MEMORY;
+        }
+        let hyper = Hyper { aux_weight: 0.0, ..Default::default() };
+        let mut gpu = GpuCortex::new(&c, b, b, t, hyper, false)?;
+        let ones = vec![1.0f32; b * t];
+        let batch = Batch { in_byte: &data.0, target: &data.1, flags: &data.2, feat: &data.3, logp: &data.4, weight: &ones };
+        gpu.forward_backward(0, &batch)?;
+        let stats = gpu.take_stats()?;
+        let grad = gpu.gradient()?;
+        let cpu = cpu_loss(&c, b, t, &data);
+        let gpu_nats = stats.bpb * std::f64::consts::LN_2;
+        assert!((gpu_nats - cpu).abs() < 1e-4 * cpu.max(1.0), "CRT3 pérdida GPU {gpu_nats} frente a CPU {cpu}");
+
+        let (d, g, xd) = (dims.d, dims.g(), dims.x());
+        let mut checks: Vec<(String, usize)> = Vec::new();
+        let mut add = |name: &str, off: usize, len: usize| {
+            for j in 0..2 {
+                checks.push((name.to_string(), off + (j * 7919 + 17) % len));
+            }
+        };
+        add("w_in", lay.w_in, d * xd);
+        add("w_q0", lay.w_q, d * d);
+        add("w_out", lay.w_out, V * d);
+        add("w_g", lay.w_g, dims.k * d);
+        add("emb", lay.emb, V * dims.e);
+        for (li, lo) in lay.layers.iter().enumerate() {
+            add(&format!("w_x{li}"), lo.w_x, g * d);
+            add(&format!("w_h{li}"), lo.w_h, g * d);
+            add(&format!("ln_g{li}"), lo.ln_g, d);
+        }
+        let eps = 1e-3f32;
+        for (name, i) in &checks {
+            let mut cp = c.clone();
+            cp.params[*i] += eps;
+            let lp = cpu_loss(&cp, b, t, &data);
+            cp.params[*i] -= 2.0 * eps;
+            let lm = cpu_loss(&cp, b, t, &data);
+            let fd = (lp - lm) / (2.0 * eps as f64);
+            let an = grad[*i] as f64;
+            let tol = 3e-4 + 0.03 * fd.abs().max(an.abs());
+            assert!((fd - an).abs() < tol, "CRT3 {name}[{i}]: FD {fd:.6} vs GPU {an:.6}");
+        }
         Ok(())
     }
 }

@@ -121,6 +121,7 @@ struct GenerationSnapshot {
     brace_depth: i32,
     paren_depth: i32,
     bracket_depth: i32,
+    answer_offset: usize,
 }
 
 /// Why [`LogosTrainer::generate_bytes`] stopped.
@@ -971,6 +972,7 @@ impl LogosTrainer {
             }
             Some(cx) => {
                 let dims = cx.dims();
+                let feat_v3 = cx.uses_feat_v3();
                 let (mut st, mut st_drop) = (CortexState::new(dims), CortexState::new(dims));
                 let mut scratch = CortexScratch::new(dims);
                 let mut feat = vec![0.0f32; dims.f];
@@ -984,11 +986,11 @@ impl LogosTrainer {
                         w[i] = 0.0;
                     }
                     let mix_short = Memory::mix_components(&scores, &w);
-                    let (prev, flags) = crate::cortex::step_inputs(&scores, &mem, &mut feat, &mut logp);
+                    let (prev, flags) = crate::cortex::step_inputs_for(&scores, &mem, &mut feat, &mut logp, feat_v3);
                     let (full, own) = cx.step_full_with_scratch(&mut st, prev, &feat, &logp, flags, &mut scratch);
                     let mut dropped = scores.clone();
                     crate::cortex::drop_long_contexts(&mut dropped, in_answer);
-                    crate::cortex::step_inputs(&dropped, &mem, &mut feat, &mut logp);
+                    crate::cortex::step_inputs_for(&dropped, &mem, &mut feat, &mut logp, feat_v3);
                     let (full_drop, _) = cx.step_full_with_scratch(&mut st_drop, prev, &feat, &logp, flags, &mut scratch);
                     out.push(EvalRecord { pots: vec![full, full_drop, own, mix, mix_short], target, in_answer, hits: scores.hits });
                     mem.read_byte(target);
@@ -1073,14 +1075,32 @@ impl LogosTrainer {
     pub fn answer(&mut self, question: &str, max_len: usize, show_details: bool) -> Result<String> {
         let question = crate::datasets::collapse_whitespace(question);
         let input = format!("P: {} R: ", question);
-        self.read_input(&input);
+        self.answer_raw_input(&input, max_len, show_details)
+    }
+
+    /// Answers a question grounded in an external memory block (Kaltsit / RayCull):
+    /// reads `[MEMORIA] <contexto> [PREGUNTA] <pregunta> [RESPUESTA] ` and generates byte by byte.
+    pub fn answer_with_memory(&mut self, memory_ctx: &str, question: &str, max_len: usize, show_details: bool) -> Result<String> {
+        let mem_clean = crate::datasets::collapse_whitespace(memory_ctx);
+        let q_clean = crate::datasets::collapse_whitespace(question);
+        let input = format!("[MEMORIA] {} [PREGUNTA] {} [RESPUESTA] ", mem_clean, q_clean);
+        self.answer_raw_input(&input, max_len, show_details)
+    }
+
+    fn answer_raw_input(&mut self, input: &str, max_len: usize, show_details: bool) -> Result<String> {
+        self.read_input(input);
 
         if show_details {
             let weights = self.memory.prompt_word_weights();
             println!(
-                "  · palabras clave: {} de {} conocidas",
+                "  · palabras clave: {} de {} conocidas{}",
                 weights.len(),
-                self.memory.prompt_words.len()
+                self.memory.prompt_words.len(),
+                if self.memory.has_memory_context {
+                    format!(" | memoria externa: {} bytes", self.memory.memory_bytes)
+                } else {
+                    String::new()
+                }
             );
             if weights.is_empty() {
                 println!("  · ninguna palabra de la pregunta apareció en el entrenamiento: responde solo con n-gramas");
@@ -1214,7 +1234,12 @@ pub(crate) fn guidance_side(mem: &Memory, cortex: Option<&Cortex>, alpha: f32) -
     }
     let mut m = mem.clone();
     let mut st = CortexState::new(c.dims());
-    read_input_into(&mut m, Some((c, &mut st)), "P:  R: ");
+    let empty_proto = if mem.has_memory_context {
+        "[PREGUNTA]  [RESPUESTA] "
+    } else {
+        "P:  R: "
+    };
+    read_input_into(&mut m, Some((c, &mut st)), empty_proto);
     Some((m, st))
 }
 
@@ -1231,7 +1256,7 @@ pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut Co
     for b in input.bytes() {
         if let (Some((c, st)), Some(sc)) = (cx.as_mut(), scratch.as_mut()) {
             let scores = mem.component_scores(&mem.history);
-            let (prev, flags) = crate::cortex::step_inputs(&scores, mem, &mut feat, &mut logp);
+            let (prev, flags) = crate::cortex::step_inputs_for(&scores, mem, &mut feat, &mut logp, c.uses_feat_v3());
             c.step_with_scratch(st, prev, &feat, &logp, flags, sc);
         }
         mem.read_byte(b);
@@ -1428,8 +1453,8 @@ fn rollout_word(
     logp: &mut [f32],
     scratch: &mut CortexScratch,
 ) -> (Vec<u8>, f32) {
-    let snap = (mem.conv_history, mem.brace_depth, mem.paren_depth, mem.bracket_depth);
-    let gsnap = (g.mem.conv_history, g.mem.brace_depth, g.mem.paren_depth, g.mem.bracket_depth);
+    let snap = (mem.conv_history, mem.brace_depth, mem.paren_depth, mem.bracket_depth, mem.answer_offset);
+    let gsnap = (g.mem.conv_history, g.mem.brace_depth, g.mem.paren_depth, g.mem.bracket_depth, g.mem.answer_offset);
     let (mut st2, mut gst2) = (st.clone(), g.st.clone());
     let (mut h, mut gh) = (*h0, *gh0);
     let mut word = vec![first.to_ascii_lowercase()];
@@ -1438,8 +1463,14 @@ fn rollout_word(
     for _ in 0..12 {
         mem.update_delimiter_depth(b);
         mem.advance_generation_cursor(b);
+        if mem.in_response_segment {
+            mem.answer_offset += 1;
+        }
         g.mem.update_delimiter_depth(b);
         g.mem.advance_generation_cursor(b);
+        if g.mem.in_response_segment {
+            g.mem.answer_offset += 1;
+        }
         h.copy_within(1..HISTORY_LEN, 0);
         h[HISTORY_LEN - 1] = b;
         gh.copy_within(1..HISTORY_LEN, 0);
@@ -1473,10 +1504,12 @@ fn rollout_word(
     mem.brace_depth = snap.1;
     mem.paren_depth = snap.2;
     mem.bracket_depth = snap.3;
+    mem.answer_offset = snap.4;
     g.mem.conv_history = gsnap.0;
     g.mem.brace_depth = gsnap.1;
     g.mem.paren_depth = gsnap.2;
     g.mem.bracket_depth = gsnap.3;
+    g.mem.answer_offset = gsnap.4;
     (word, lp_sum / n as f32)
 }
 
@@ -1503,9 +1536,9 @@ pub(crate) fn cortex_potentials(
     scratch: &mut CortexScratch,
 ) -> [f32; BYTE_VOCAB] {
     let scores = mem.component_scores(history);
-    crate::cortex::table_features(&scores, mem, feat);
-    crate::cortex::table_logp(&scores, logp);
     let prev = history[HISTORY_LEN - 1];
+    crate::cortex::table_features_for(&scores, mem, prev, feat, c.uses_feat_v3());
+    crate::cortex::table_logp(&scores, logp);
     let flags = crate::cortex::step_flags_for(mem, prev);
     c.step_with_scratch(st, prev, feat, logp, flags, scratch)
 }
@@ -1538,6 +1571,7 @@ pub(crate) fn generate_answer_rule(
         brace_depth: mem.brace_depth,
         paren_depth: mem.paren_depth,
         bracket_depth: mem.bracket_depth,
+        answer_offset: mem.answer_offset,
     };
     let (mut feat, mut logp, mut scratch) = match &cx {
         Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB], Some(CortexScratch::new(c.dims()))),
@@ -1689,9 +1723,15 @@ pub(crate) fn generate_answer_rule(
         }
         mem.update_delimiter_depth(chosen);
         mem.advance_generation_cursor(chosen);
+        if mem.in_response_segment {
+            mem.answer_offset += 1;
+        }
         if let Some(g) = guide.as_mut() {
             g.mem.update_delimiter_depth(chosen);
             g.mem.advance_generation_cursor(chosen);
+            if g.mem.in_response_segment {
+                g.mem.answer_offset += 1;
+            }
             guide_history.copy_within(1..HISTORY_LEN, 0);
             guide_history[HISTORY_LEN - 1] = chosen;
         }
@@ -1699,10 +1739,13 @@ pub(crate) fn generate_answer_rule(
         stream_hash = (stream_hash ^ chosen as u64).wrapping_mul(0x0000_0100_0000_01B3);
         *recent_dodecagrams.entry((dodeca_bucket, chosen)).or_insert(0) += 1;
 
-        if stop_at_end && ends_with_protocol_marker(&out_bytes) {
-            out_bytes.truncate(out_bytes.len() - 4);
-            reason = StopReason::Marker;
-            break;
+        if stop_at_end {
+            let mlen = protocol_marker_suffix_len(&out_bytes);
+            if mlen > 0 {
+                out_bytes.truncate(out_bytes.len() - mlen);
+                reason = StopReason::Marker;
+                break;
+            }
         }
         probe_history.copy_within(1..HISTORY_LEN, 0);
         probe_history[HISTORY_LEN - 1] = chosen;
@@ -1712,6 +1755,7 @@ pub(crate) fn generate_answer_rule(
     mem.brace_depth = snapshot.brace_depth;
     mem.paren_depth = snapshot.paren_depth;
     mem.bracket_depth = snapshot.bracket_depth;
+    mem.answer_offset = snapshot.answer_offset;
     (out_bytes, reason, p_end)
 }
 
@@ -1926,13 +1970,25 @@ pub const GEN_EVAL_LEN: usize = 400;
 /// greedy), so it is not compared any more.
 const GEN_EVAL_FACTORS: [f32; 2] = [0.0, 0.5];
 
-/// True when `out` ends with a protocol marker that starts another turn: ` R: ` or ` P: `
-/// (also after a newline).
-pub(crate) fn ends_with_protocol_marker(out: &[u8]) -> bool {
+/// Returns the byte length of a trailing turn-boundary protocol marker (` R: `, ` P: `,
+/// `[MEMORIA] `, `[PREGUNTA] `, `[RESPUESTA] `, also with `\n`), or `0` if none matches.
+pub(crate) fn protocol_marker_suffix_len(out: &[u8]) -> usize {
     let n = out.len();
-    n >= 4
+    if n >= 4
         && (out[n - 3..] == *b"R: " || out[n - 3..] == *b"P: ")
         && (out[n - 4] == b' ' || out[n - 4] == b'\n')
+    {
+        return 4;
+    }
+    if n >= 10 && matches!(out[n - 1], b' ' | b'\n') {
+        for tag in [b"[MEMORIA]".as_slice(), b"[PREGUNTA]".as_slice(), b"[RESPUESTA]".as_slice()] {
+            let mlen = tag.len() + 1;
+            if n >= mlen && &out[n - mlen..n - 1] == tag {
+                return mlen;
+            }
+        }
+    }
+    0
 }
 
 /// Draws a byte with probability proportional to exp((wave - max) / temperature).

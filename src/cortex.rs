@@ -14,7 +14,7 @@
 //!
 //! Not an LLM: no attention, no pretrained weights or tokenizer; one raw byte per step.
 
-use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, Memory, read_f32_slice, write_f32_slice};
+use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, MAX_PROMPT_WORDS, Memory, read_f32_slice, write_f32_slice};
 use anyhow::{Result, bail};
 use std::io::{Read, Write};
 
@@ -31,12 +31,32 @@ pub const FLAG_RESET: i32 = 1;
 pub const FLAG_PROMPT: i32 = 2;
 pub const FLAG_RESP: i32 = 4;
 pub const FLAG_VALID: i32 = 8;
+/// Reading an external `[MEMORIA] ...` context block (Kaltsit / RayCull).
+pub const FLAG_MEMORY: i32 = 16;
 
-/// Marks the cortex block at the end of a checkpoint.
-/// Marks the cortex block at the end of a checkpoint (`CRTX`: first version, question
-/// vector into one layer only; `CRT2` stores `Dims::q`).
-const CORTEX_MAGIC: &[u8; 4] = b"CRT2";
+/// Marks the cortex block at the end of a checkpoint:
+/// - `CRTX` (V1): first version, question vector into 1 layer only;
+/// - `CRT2` (V2): stores `Dims::q`;
+/// - `CRT3` (V3): stores `Dims::q` + `arch_flags` (scaled dims, fixed `longest == 0`
+///   confidence feature, extended `[MEMORIA]` / lexical features `46..64`).
+const CORTEX_MAGIC_V3: &[u8; 4] = b"CRT3";
+const CORTEX_MAGIC_V2: &[u8; 4] = b"CRT2";
 const CORTEX_MAGIC_V1: &[u8; 4] = b"CRTX";
+
+/// `arch_flags` bit 0: uses the `CRT3` feature layout (no `longest == 0` confidence collision,
+/// plus slots `46..64` for `[MEMORIA]` / conversation structure / lexical boundaries / Kaltsit).
+pub const CRT3_FLAG_FEAT_V3: u32 = 1 << 0;
+/// `arch_flags` bit 1: trained in pure-Cortex mode (`--tablas-mb 0`).
+pub const CRT3_FLAG_PURE_CORTEX: u32 = 1 << 1;
+
+/// Metadata parsed from the header of a serialized `CRTX` / `CRT2` / `CRT3` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CortexHeader {
+    pub format_version: u8,
+    pub dims: Dims,
+    pub arch_flags: u32,
+    pub adam_step: u64,
+}
 
 /// Sizes of the cortex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +169,8 @@ pub struct Cortex {
     pub adam_m: Vec<f32>,
     pub adam_v: Vec<f32>,
     pub adam_step: u64,
+    /// `CRT3` architecture / feature flags (`0` when loaded from legacy `CRTX`/`CRT2`).
+    pub arch_flags: u32,
 }
 
 /// Recurrent state of one stream.
@@ -265,11 +287,31 @@ impl Cortex {
             p[layout.b_g + k] = softplus_inv(INITIAL_GATES[k % K_TABLES]);
         }
         let n = layout.total;
-        Cortex { layout, params: p, adam_m: vec![0.0; n], adam_v: vec![0.0; n], adam_step: 0 }
+        Cortex {
+            layout,
+            params: p,
+            adam_m: vec![0.0; n],
+            adam_v: vec![0.0; n],
+            adam_step: 0,
+            arch_flags: CRT3_FLAG_FEAT_V3,
+        }
     }
 
     pub fn dims(&self) -> Dims {
         self.layout.dims
+    }
+
+    /// True when this cortex uses the `CRT3` feature layout (fixed `longest == 0` confidence
+    /// plus slots `46..64`). Legacy `CRTX`/`CRT2` brains return `false` for bit-exact parity.
+    #[inline]
+    pub fn uses_feat_v3(&self) -> bool {
+        self.arch_flags & CRT3_FLAG_FEAT_V3 != 0
+    }
+
+    /// True when this cortex was initialized/trained in pure-Cortex mode (`--tablas-mb 0`).
+    #[inline]
+    pub fn is_pure_cortex(&self) -> bool {
+        self.arch_flags & CRT3_FLAG_PURE_CORTEX != 0
     }
 
     /// One forward step on the CPU (evaluation, chat). `in_byte` is the byte read before this
@@ -395,13 +437,15 @@ impl Cortex {
         (logits, own)
     }
 
-    /// Writes the cortex block (dims, parameters, AdamW state).
+    /// Writes the cortex block in `CRT3` format (dims, `arch_flags`, `adam_step`, parameters,
+    /// AdamW state). Legacy `CRT2` brains re-saved here preserve `arch_flags == 0`.
     pub fn write_to(&self, w: &mut dyn Write) -> Result<()> {
-        w.write_all(CORTEX_MAGIC)?;
+        w.write_all(CORTEX_MAGIC_V3)?;
         let dm = self.dims();
         for v in [dm.d, dm.l, dm.e, dm.f, dm.k, dm.q] {
             w.write_all(&(v as u32).to_le_bytes())?;
         }
+        w.write_all(&self.arch_flags.to_le_bytes())?;
         w.write_all(&self.adam_step.to_le_bytes())?;
         write_f32_slice(w, &self.params)?;
         write_f32_slice(w, &self.adam_m)?;
@@ -409,9 +453,9 @@ impl Cortex {
         Ok(())
     }
 
-    /// Reads the cortex block written by [`Self::write_to`]; returns `Ok(None)` ONLY on a clean
-    /// 0-byte EOF (checkpoint without a cortex block), and `Err` on truncated or corrupt blocks.
-    pub fn read_from(r: &mut dyn Read) -> Result<Option<Self>> {
+    /// Reads only the header of a `CRTX` / `CRT2` / `CRT3` block (`Ok(None)` ONLY on clean
+    /// 0-byte EOF; `Err` on truncated or unknown magic).
+    pub fn read_header_from(r: &mut dyn Read) -> Result<Option<CortexHeader>> {
         let mut magic = [0u8; 4];
         loop {
             match r.read(&mut magic[..1]) {
@@ -423,9 +467,10 @@ impl Cortex {
         }
         r.read_exact(&mut magic[1..])
             .map_err(|e| anyhow::anyhow!("bloque del Córtex truncado al leer la cabecera: {}", e))?;
-        let fields = match &magic {
-            m if m == CORTEX_MAGIC => 6,
-            m if m == CORTEX_MAGIC_V1 => 5,
+        let (version, fields, has_flags) = match &magic {
+            m if m == CORTEX_MAGIC_V3 => (3u8, 6usize, true),
+            m if m == CORTEX_MAGIC_V2 => (2u8, 6usize, false),
+            m if m == CORTEX_MAGIC_V1 => (1u8, 5usize, false),
             _ => bail!("bloque desconocido al final del cerebro: {:?}", String::from_utf8_lossy(&magic)),
         };
         let mut v = [1usize; 6];
@@ -434,11 +479,33 @@ impl Cortex {
             r.read_exact(&mut b4)?;
             *x = u32::from_le_bytes(b4) as usize;
         }
-        let dims = Dims { d: v[0], l: v[1], e: v[2], f: v[3], k: v[4], q: v[5] };
+        let arch_flags = if has_flags {
+            r.read_exact(&mut b4)?;
+            u32::from_le_bytes(b4)
+        } else {
+            0
+        };
         let mut b8 = [0u8; 8];
         r.read_exact(&mut b8)?;
-        let mut c = Cortex::new(dims, 0);
-        c.adam_step = u64::from_le_bytes(b8);
+        let adam_step = u64::from_le_bytes(b8);
+        let dims = Dims { d: v[0], l: v[1], e: v[2], f: v[3], k: v[4], q: v[5] };
+        anyhow::ensure!(
+            dims.d > 0 && dims.l > 0 && dims.e > 0 && dims.f >= 46 && dims.k > 0 && dims.q <= dims.l,
+            "dimensiones del Córtex inválidas en el checkpoint: {:?}",
+            dims
+        );
+        Ok(Some(CortexHeader { format_version: version, dims, arch_flags, adam_step }))
+    }
+
+    /// Reads a `CRTX`, `CRT2`, or `CRT3` cortex block; returns `Ok(None)` ONLY on a clean
+    /// 0-byte EOF (checkpoint without a cortex block), and `Err` on truncated or corrupt blocks.
+    pub fn read_from(r: &mut dyn Read) -> Result<Option<Self>> {
+        let Some(hdr) = Self::read_header_from(r)? else {
+            return Ok(None);
+        };
+        let mut c = Cortex::new(hdr.dims, 0);
+        c.arch_flags = hdr.arch_flags;
+        c.adam_step = hdr.adam_step;
         read_f32_slice(r, &mut c.params)?;
         read_f32_slice(r, &mut c.adam_m)?;
         read_f32_slice(r, &mut c.adam_v)?;
@@ -478,12 +545,91 @@ pub fn step_flags_for(m: &Memory, prev: u8) -> i32 {
     if m.in_response_segment {
         f |= FLAG_RESP;
     }
+    if m.in_memory_segment {
+        f |= FLAG_MEMORY;
+    }
     f
 }
 
 /// Step flags from the stream state before reading the target byte.
 pub fn step_flags(m: &Memory) -> i32 {
     step_flags_for(m, m.prev_byte)
+}
+
+/// Converts an `f32` to IEEE-754 binary16 (`u16`), round-to-nearest-even (deterministic pure
+/// bit manipulation; halves PCIe H2D traffic for `logp` transfers).
+#[inline]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7E00 | ((mant >> 13) as u16);
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -14 {
+        if unbiased < -25 {
+            return sign;
+        }
+        if unbiased == -25 {
+            return if mant > 0 { sign | 1 } else { sign };
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13; // 14..=23
+        let half = 1u32 << (shift - 1);
+        let lsb = (m >> shift) & 1;
+        let rounded = (m + (half - 1) + lsb) >> shift;
+        return sign | (rounded as u16);
+    }
+
+    let h_exp = ((unbiased + 15) as u32) << 10;
+    let rounded = mant + 0x0000_0FFF + ((mant >> 13) & 1);
+    if rounded >= 0x0080_0000 {
+        let next_exp = (unbiased + 16) as u32;
+        if next_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((next_exp << 10) as u16);
+    }
+    sign | ((h_exp | (rounded >> 13)) as u16)
+}
+
+/// Converts an IEEE-754 binary16 (`u16`) back to `f32` (exact match with PTX `cvt.f32.f16`).
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 31 {
+        let f_mant = if mant == 0 { 0 } else { 0x0040_0000 | (mant << 13) };
+        return f32::from_bits(sign | 0x7F80_0000 | f_mant);
+    }
+    let f_exp = (exp + (127 - 15)) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
 }
 
 /// Removes the 24 and 48-byte contexts from `scores` (table dropout while training): their
@@ -503,21 +649,46 @@ pub fn drop_long_contexts(scores: &mut ComponentScores, in_response: bool) {
     scores.conf_set = scores.order_set * 5 + longest_conf;
 }
 
-/// Writes the `k x 256` table distributions of `scores` into `logp`.
+/// Writes the `k x 256` table distributions of `scores` into `logp` (`f32`).
 pub fn table_logp(scores: &ComponentScores, logp: &mut [f32]) {
     for (k, &c) in TABLE_COMPONENTS.iter().enumerate() {
         logp[k * BYTE_VOCAB..(k + 1) * BYTE_VOCAB].copy_from_slice(&scores.c[c]);
     }
 }
 
+/// Writes the `k x 256` table distributions of `scores` into `logp` packed as IEEE-754 `f16`
+/// (`u16`), halving host RAM and PCIe H2D transfer volume during GPU training.
+pub fn table_logp_f16(scores: &ComponentScores, logp: &mut [u16]) {
+    for (k, &c) in TABLE_COMPONENTS.iter().enumerate() {
+        let dst = &mut logp[k * BYTE_VOCAB..(k + 1) * BYTE_VOCAB];
+        let src = &scores.c[c];
+        for (o, &v) in dst.iter_mut().zip(src.iter()) {
+            *o = f32_to_f16(v);
+        }
+    }
+}
+
 /// The table summary given to the cortex at each step (`feat.len()` values, zero-padded):
-/// - per table (10 x 3): log-probability of its most likely byte (/4), entropy (/ln 256), and
-///   how much its context can be trusted (confidence code / 5; for 1 and 2 B, 1 when the row
-///   has data);
-/// - longest sparse context found (one-hot of 6) and its confidence (one-hot of 5);
-/// - inside the prompt, inside the answer;
-/// - code depth of `{` `(` `[` (each min(depth, 4) / 4).
-pub fn table_features(scores: &ComponentScores, m: &Memory, feat: &mut [f32]) {
+/// - `0..30`  per table (10 x 3): top log-probability (/4), entropy (/ln 256), confidence;
+/// - `30..36` longest sparse context found (one-hot of 6: none, 4, 7, 12, 24, 48 B);
+/// - `36..41` confidence of the longest sparse context (one-hot of 5; in `feat_v3`, all zero
+///            when `longest == 0` to eliminate the `conf_set % 5 == 0` collision);
+/// - `41..43` `in_prompt_segment`, `in_response_segment`;
+/// - `43..46` code delimiter depth of `{`, `(`, `[` (each `min(depth, 4) / 4`);
+/// - `46..64` (`CRT3` when `feat_v3 == true` and `feat.len() >= 64`):
+///   - `46`: `in_memory_segment` (`[MEMORIA] ...`),
+///   - `47`: `has_memory_context` (external memory block active on this turn),
+///   - `48`: normalized external memory block length (`ln(1 + memory_bytes) / 8`),
+///   - `49`: `in_prompt_content()` (excludes protocol markers),
+///   - `50`: normalized prompt length (`ln(1 + prompt_bytes) / 8`),
+///   - `51`: normalized answer offset (`ln(1 + answer_offset) / 8.5`),
+///   - `52`: normalized prompt keyword density (`prompt_words / MAX_PROMPT_WORDS`),
+///   - `53`: bridge keyword coverage inside answers (`known_prompt_words / prompt_words`),
+///   - `54`: `tables_active` (`1.0` with active tables, `0.0` in pure-Cortex mode),
+///   - `55..59`: `prev` byte class (word char, whitespace, sentence `.`/`!`/`?`, newline),
+///   - `59`: sparse byte-table hit fraction (`4B..48B` hits / 5),
+///   - `60..64`: reserved `external_memory_meta[0..4]` for Kaltsit / RayCull signals.
+pub fn table_features_for(scores: &ComponentScores, m: &Memory, prev: u8, feat: &mut [f32], feat_v3: bool) {
     feat.iter_mut().for_each(|x| *x = 0.0);
     let ln256 = (BYTE_VOCAB as f32).ln();
     let mut i = 0usize;
@@ -540,7 +711,9 @@ pub fn table_features(scores: &ComponentScores, m: &Memory, feat: &mut [f32]) {
     let longest = scores.order_set / 2;
     feat[i + longest] = 1.0;
     i += 6;
-    feat[i + scores.conf_set % 5] = 1.0;
+    if !feat_v3 || longest > 0 {
+        feat[i + scores.conf_set % 5] = 1.0;
+    }
     i += 5;
     feat[i] = m.in_prompt_segment as u8 as f32;
     feat[i + 1] = m.in_response_segment as u8 as f32;
@@ -548,15 +721,67 @@ pub fn table_features(scores: &ComponentScores, m: &Memory, feat: &mut [f32]) {
     feat[i] = m.brace_depth.min(4) as f32 / 4.0;
     feat[i + 1] = m.paren_depth.min(4) as f32 / 4.0;
     feat[i + 2] = m.bracket_depth.min(4) as f32 / 4.0;
-    debug_assert!(i + 3 <= feat.len());
+    i += 3;
+    debug_assert!(i == 46 && i <= feat.len());
+
+    if feat_v3 && feat.len() >= 64 {
+        feat[46] = m.in_memory_segment as u8 as f32;
+        feat[47] = m.has_memory_context as u8 as f32;
+        feat[48] = if m.has_memory_context {
+            ((m.memory_bytes as f32).ln_1p() / 8.0).min(1.0)
+        } else {
+            0.0
+        };
+        feat[49] = m.in_prompt_content() as u8 as f32;
+        feat[50] = if m.in_prompt_segment || m.in_response_segment {
+            ((m.prompt_bytes as f32).ln_1p() / 8.0).min(1.0)
+        } else {
+            0.0
+        };
+        feat[51] = if m.in_response_segment {
+            ((m.answer_offset as f32).ln_1p() / 8.5).min(1.0)
+        } else {
+            0.0
+        };
+        feat[52] = (m.prompt_words.len() as f32 / MAX_PROMPT_WORDS as f32).min(1.0);
+        feat[53] = if m.in_response_segment && !m.prompt_words.is_empty() {
+            (m.prompt_word_weights_cache.len() as f32 / m.prompt_words.len() as f32).min(1.0)
+        } else {
+            0.0
+        };
+        feat[54] = m.tables_active as u8 as f32;
+        feat[55] = (prev.is_ascii_alphanumeric() || prev >= 0x80) as u8 as f32;
+        feat[56] = matches!(prev, b' ' | b'\n' | b'\r' | b'\t') as u8 as f32;
+        feat[57] = matches!(prev, b'.' | b'!' | b'?') as u8 as f32;
+        feat[58] = (prev == b'\n') as u8 as f32;
+        feat[59] = scores.hits[..5].iter().filter(|&&h| h).count() as f32 / 5.0;
+        feat[60..64].copy_from_slice(&m.external_memory_meta);
+    }
 }
 
-/// Features, distributions and flags of the next step of a stream (`scores` already computed
-/// on `m.history`).
-pub fn step_inputs(scores: &ComponentScores, m: &Memory, feat: &mut [f32], logp: &mut [f32]) -> (u8, i32) {
-    table_features(scores, m, feat);
+/// Default `CRT3` table feature summary for `m.prev_byte`.
+pub fn table_features(scores: &ComponentScores, m: &Memory, feat: &mut [f32]) {
+    table_features_for(scores, m, m.prev_byte, feat, true);
+}
+
+/// Features, `f32` distributions and flags of the next step of a stream (`scores` already
+/// computed on `m.history`), using the feature layout matching `feat_v3`.
+pub fn step_inputs_for(scores: &ComponentScores, m: &Memory, feat: &mut [f32], logp: &mut [f32], feat_v3: bool) -> (u8, i32) {
+    table_features_for(scores, m, m.prev_byte, feat, feat_v3);
     table_logp(scores, logp);
     (m.prev_byte, step_flags(m))
+}
+
+/// Features, `f16`-packed distributions and flags of the next step of a stream (GPU training).
+pub fn step_inputs_f16(scores: &ComponentScores, m: &Memory, feat: &mut [f32], logp: &mut [u16], feat_v3: bool) -> (u8, i32) {
+    table_features_for(scores, m, m.prev_byte, feat, feat_v3);
+    table_logp_f16(scores, logp);
+    (m.prev_byte, step_flags(m))
+}
+
+/// Features, `f32` distributions and flags (using the `CRT3` feature layout).
+pub fn step_inputs(scores: &ComponentScores, m: &Memory, feat: &mut [f32], logp: &mut [f32]) -> (u8, i32) {
+    step_inputs_for(scores, m, feat, logp, true)
 }
 
 /// Deterministic per-step coin (table dropout): true with probability `p`.
@@ -612,6 +837,142 @@ mod tests {
         assert!(Cortex::read_from(&mut b"CR".as_slice()).is_err());
         assert!(Cortex::read_from(&mut &buf[..buf.len() - 4]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn crt3_round_trip_and_crt2_crtx_backward_compat() -> Result<()> {
+        let dims = Dims { d: 24, l: 4, e: 8, f: 64, k: K_TABLES, q: 1 };
+        let mut c3 = Cortex::new(dims, 13);
+        c3.adam_step = 777;
+        c3.arch_flags = CRT3_FLAG_FEAT_V3 | CRT3_FLAG_PURE_CORTEX;
+        c3.adam_v[11] = 0.125;
+
+        let mut buf3 = Vec::new();
+        c3.write_to(&mut buf3)?;
+        assert_eq!(&buf3[..4], b"CRT3");
+        let hdr3 = Cortex::read_header_from(&mut buf3.as_slice())?.expect("hdr3");
+        assert_eq!(hdr3.format_version, 3);
+        assert_eq!(hdr3.dims, dims);
+        assert_eq!(hdr3.arch_flags, c3.arch_flags);
+        assert_eq!(hdr3.adam_step, 777);
+        let r3 = Cortex::read_from(&mut buf3.as_slice())?.expect("crt3");
+        assert!(r3.uses_feat_v3());
+        assert!(r3.is_pure_cortex());
+        assert_eq!(r3.params, c3.params);
+        assert_eq!(r3.adam_v[11], 0.125);
+
+        // Legacy CRT2 binary block must still load cleanly with arch_flags == 0 (`!uses_feat_v3`).
+        let mut buf2 = Vec::new();
+        buf2.extend_from_slice(b"CRT2");
+        for v in [dims.d, dims.l, dims.e, dims.f, dims.k, dims.q] {
+            buf2.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        buf2.extend_from_slice(&99u64.to_le_bytes());
+        write_f32_slice(&mut buf2, &c3.params)?;
+        write_f32_slice(&mut buf2, &c3.adam_m)?;
+        write_f32_slice(&mut buf2, &c3.adam_v)?;
+        let r2 = Cortex::read_from(&mut buf2.as_slice())?.expect("crt2");
+        assert_eq!(r2.dims(), dims);
+        assert_eq!(r2.adam_step, 99);
+        assert_eq!(r2.arch_flags, 0);
+        assert!(!r2.uses_feat_v3());
+        assert_eq!(r2.params, c3.params);
+
+        // Legacy CRTX (V1, 5 dim fields, implicit q=1) must also load cleanly.
+        let mut buf1 = Vec::new();
+        buf1.extend_from_slice(b"CRTX");
+        for v in [dims.d, dims.l, dims.e, dims.f, dims.k] {
+            buf1.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        buf1.extend_from_slice(&12u64.to_le_bytes());
+        write_f32_slice(&mut buf1, &c3.params)?;
+        write_f32_slice(&mut buf1, &c3.adam_m)?;
+        write_f32_slice(&mut buf1, &c3.adam_v)?;
+        let r1 = Cortex::read_from(&mut buf1.as_slice())?.expect("crtx");
+        assert_eq!(r1.dims().q, 1);
+        assert_eq!(r1.adam_step, 12);
+        assert!(!r1.uses_feat_v3());
+        Ok(())
+    }
+
+    #[test]
+    fn f16_round_trip_logp_precision_and_edge_cases() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f32_to_f16(-1.0), 0xBC00);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert_eq!(f32_to_f16(65504.0), 0x7BFF);
+        assert_eq!(f16_to_f32(0x7BFF), 65504.0);
+        assert!(f16_to_f32(f32_to_f16(f32::INFINITY)).is_infinite());
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+        // Smallest positive subnormal 2^-24.
+        let sub = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16(sub), 0x0001);
+        assert_eq!(f16_to_f32(0x0001), sub);
+
+        // Log-probability range [-28.0, 0.0]: tight bounded quantization error.
+        let mut max_err_typical = 0.0f32;
+        for step in 0..=2800 {
+            let x = -(step as f32) * 0.01;
+            let y = f16_to_f32(f32_to_f16(x));
+            let err = (x - y).abs();
+            assert!(err <= 0.016, "f16 error too large at {x}: got {y} (err={err})");
+            if x >= -6.0 {
+                max_err_typical = max_err_typical.max(err);
+            }
+        }
+        assert!(max_err_typical <= 0.0025, "typical logp f16 error too large: {max_err_typical}");
+    }
+
+    #[test]
+    fn table_features_v3_longest_zero_fix_and_memory_slots() {
+        let mut mem = Memory::with_table_divisor(4096);
+        mem.reset_stream_state();
+        mem.read_byte(END_OF_SAMPLE);
+        let scores = mem.component_scores(&mem.history);
+        assert_eq!(scores.order_set / 2, 0, "fresh tables must have longest == 0");
+
+        let mut feat_v3 = [0.0f32; 64];
+        let mut feat_v2 = [0.0f32; 64];
+        table_features_for(&scores, &mem, mem.prev_byte, &mut feat_v3, true);
+        table_features_for(&scores, &mem, mem.prev_byte, &mut feat_v2, false);
+
+        // V3 eliminates the longest==0 collision on feat[36..41].
+        assert_eq!(feat_v3[30], 1.0);
+        assert!(feat_v3[36..41].iter().all(|&v| v == 0.0), "CRT3 must keep feat[36..41] zero when longest==0");
+        // V2 keeps exact legacy compatibility for existing CRT2 checkpoints.
+        assert_eq!(feat_v2[36], 1.0);
+        assert!(feat_v2[46..64].iter().all(|&v| v == 0.0));
+
+        // External [MEMORIA] ... [PREGUNTA] ... [RESPUESTA] feature slots 46..64.
+        for &b in b"[MEMORIA] hecho kaltsit " {
+            mem.read_byte(b);
+        }
+        mem.external_memory_meta = [0.9, 0.5, 0.25, 0.75];
+        let sc_m = mem.component_scores(&mem.history);
+        table_features_for(&sc_m, &mem, mem.prev_byte, &mut feat_v3, true);
+        assert_eq!(feat_v3[46], 1.0, "in_memory_segment");
+        assert_eq!(feat_v3[47], 1.0, "has_memory_context");
+        assert!(feat_v3[48] > 0.0, "normalized memory_bytes");
+        assert_eq!(feat_v3[60..64], [0.9, 0.5, 0.25, 0.75]);
+        assert_ne!(step_flags(&mem) & FLAG_MEMORY, 0);
+        assert_eq!(step_flags(&mem) & FLAG_PROMPT, 0);
+
+        for &b in b"[PREGUNTA] que es rust? [RESPUESTA] un lenguaje." {
+            mem.read_byte(b);
+        }
+        let sc_r = mem.component_scores(&mem.history);
+        table_features_for(&sc_r, &mem, mem.prev_byte, &mut feat_v3, true);
+        assert_eq!(feat_v3[46], 0.0, "exited memory segment");
+        assert_eq!(feat_v3[47], 1.0, "has_memory_context persists through answer");
+        assert_eq!(feat_v3[42], 1.0, "in_response_segment");
+        assert!(feat_v3[50] > 0.0, "prompt_bytes recorded");
+        assert!(feat_v3[51] > 0.0, "answer_offset recorded");
+        assert_eq!(feat_v3[57], 1.0, "trailing '.' sets sentence-punctuation cue");
     }
 
     #[test]

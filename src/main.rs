@@ -40,6 +40,9 @@ COMANDOS
   continuar "texto"         Continúa un texto libre (cuento, código) sin formato pregunta/respuesta
   diagnosticar              Con Córtex: cuánto depende cada respuesta de su pregunta, dónde
                             está la pérdida y por qué las respuestas terminan (no entrena)
+  acoplar                   Acopla un Córtex (`CRT2`/`CRT3`, p. ej. entrenado en Colab) sobre las
+                            tablas completas de otro cerebro sin duplicar RAM (--cerebro,
+                            --cortex-de, --salida)
   estado                    Muestra el cerebro guardado, los datasets y el progreso
   ayuda                     Muestra esta ayuda
 
@@ -88,7 +91,11 @@ OPCIONES
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
   --cortex                  Entrena el Córtex Latente en la GPU (binario con la feature gpu) junto
-                            con las tablas: --flujos N (512), --micro N (128 flujos por paso de
+                            con las tablas: --capas N (capas GRU, 3 por defecto; p. ej. 4-6 en CRT3),
+                            --dim N (dimensión oculta, 512 por defecto; p. ej. 1024-1536 en CRT3),
+                            --tablas-mb N (presupuesto de RAM en MiB para las tablas de un cerebro
+                            nuevo; 0 = modo Córtex puro, p. ej. 256 o 512 en Colab; omitido = 11.2 GiB),
+                            --flujos N (512), --micro N (128 flujos por paso de
                             AdamW), --ventana N (64 pasos de BPTT), --lr x (0.002), --aux x (peso
                             de la pérdida de la cabeza propia, 0), --abandono x (0.15: oculta las
                             tablas de 24/48 B), --sin-tf32 (GEMM en FP32), --q-capas N
@@ -96,6 +103,11 @@ OPCIONES
                             --peso-respuesta x y --tramo-respuesta N (peso de la pérdida
                             en los primeros N bytes de cada respuesta: 1 y 64), --peso-pregunta
                             y (peso de los bytes de la pregunta, 0.25)
+  --cortex-de <ruta>        Carga solo los pesos del Córtex (`CRT2`/`CRT3`) desde otro checkpoint
+                            sobre las tablas de --cerebro (en acoplar, evaluar, chat o preguntar)
+  --salida <ruta>           Ruta de salida para `logos acoplar`
+  --memoria <texto>         En `preguntar`, inyecta un bloque de contexto externo
+                            `[MEMORIA] <texto> [PREGUNTA] <q> [RESPUESTA] ` (Kaltsit / RayCull)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --ejecutar-rust           En chat/preguntar compila y ejecuta bloques ```rust con fn main
@@ -141,6 +153,12 @@ struct Cli {
     plausibilidad: Option<f32>,
     reserva: Option<datasets::Reserva>,
     cortex: bool,
+    capas: Option<usize>,
+    dim: Option<usize>,
+    tablas_mb: Option<usize>,
+    cortex_de: Option<PathBuf>,
+    salida: Option<PathBuf>,
+    memoria: Option<String>,
     flujos: Option<usize>,
     micro: Option<usize>,
     ventana: Option<usize>,
@@ -204,6 +222,12 @@ fn parse_cli() -> Result<Cli> {
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
             "--cortex" | "--córtex" => cli.cortex = true,
+            "--capas" => cli.capas = Some(value(&mut i, a)?.parse().context("--capas")?),
+            "--dim" => cli.dim = Some(value(&mut i, a)?.parse().context("--dim")?),
+            "--tablas-mb" => cli.tablas_mb = Some(value(&mut i, a)?.parse().context("--tablas-mb")?),
+            "--cortex-de" => cli.cortex_de = Some(PathBuf::from(value(&mut i, a)?)),
+            "--salida" => cli.salida = Some(PathBuf::from(value(&mut i, a)?)),
+            "--memoria" => cli.memoria = Some(value(&mut i, a)?),
             "--flujos" => cli.flujos = Some(value(&mut i, a)?.parse().context("--flujos")?),
             "--micro" => cli.micro = Some(value(&mut i, a)?.parse().context("--micro")?),
             "--ventana" => cli.ventana = Some(value(&mut i, a)?.parse().context("--ventana")?),
@@ -358,11 +382,15 @@ fn new_trainer_with_memory(cli: &Cli, mut memory: Memory) -> Result<LogosTrainer
 }
 
 fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
-    new_trainer_with_memory(cli, Memory::new())
+    let mem = match cli.tablas_mb {
+        Some(mib) => Memory::with_table_budget_mib(mib),
+        None => Memory::new(),
+    };
+    new_trainer_with_memory(cli, mem)
 }
 
 /// Warns clearly when CLI flags are inactive for the loaded brain or active command mode.
-fn warn_inactive_cli_flags(cli: &Cli, t: &LogosTrainer, resuming_cortex: bool) {
+fn warn_inactive_cli_flags(cli: &Cli, t: &LogosTrainer, resuming_brain: bool, resuming_cortex: bool) {
     if !cli.apagar.is_empty() && t.cortex.is_some() {
         eprintln!(
             "[Aviso] --apagar solo afecta a la mezcla lineal de tablas; en un cerebro con Córtex no desactiva las compuertas del Córtex."
@@ -375,15 +403,21 @@ fn warn_inactive_cli_flags(cli: &Cli, t: &LogosTrainer, resuming_cortex: bool) {
             "[Aviso] --releer / --inhibir están inactivos porque --guia es 0 (actívalos junto con --guia > 0)."
         );
     }
-    if resuming_cortex && cli.q_capas.is_some() {
+    if resuming_cortex && (cli.q_capas.is_some() || cli.capas.is_some() || cli.dim.is_some()) {
         eprintln!(
-            "[Aviso] --q-capas se ignora al reanudar un cerebro que ya tiene Córtex (usa --desde-cero para cambiar su arquitectura)."
+            "[Aviso] --capas / --dim / --q-capas se ignoran al reanudar un cerebro que ya tiene Córtex (usa --desde-cero para cambiar su arquitectura)."
+        );
+    }
+    if resuming_brain && cli.tablas_mb.is_some() {
+        eprintln!(
+            "[Aviso] --tablas-mb se ignora al reanudar un cerebro guardado (conserva el tamaño de tablas del checkpoint; usa --desde-cero para cambiarlo)."
         );
     }
 }
 
 /// Builds a trainer with the saved brain without pre-allocating empty 11.2 GiB tables first;
-/// fails with a clear message if no checkpoint exists.
+/// fails with a clear message if no checkpoint exists. If `--cortex-de` is set, grafts that
+/// checkpoint's Cortex block onto the loaded tables in O(1) extra table RAM.
 fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
     let mut t = new_trainer_with_memory(cli, Memory::empty_shell())?;
     if !t.load_checkpoint_if_present()? {
@@ -392,7 +426,21 @@ fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
             t.config.checkpoint_path.display()
         );
     }
-    warn_inactive_cli_flags(cli, &t, false);
+    if let Some(cx_path) = &cli.cortex_de {
+        let cx = Memory::read_cortex_from_checkpoint(cx_path)?
+            .with_context(|| format!("'{}' no contiene un bloque de Córtex", cx_path.display()))?;
+        let d = cx.dims();
+        println!(
+            "[Córtex] Acoplado desde '{}' ({} capas x {}, {:.2}M parámetros, {})",
+            cx_path.display(),
+            d.l,
+            d.d,
+            cx.layout.total as f64 / 1e6,
+            if cx.uses_feat_v3() { "CRT3" } else { "CRT2" }
+        );
+        t.cortex = Some(cx);
+    }
+    warn_inactive_cli_flags(cli, &t, false, false);
     println!(
         "[Cerebro] '{}' cargado ({} bytes aprendidos, {} preguntas/respuestas vistas)",
         t.config.checkpoint_path.display(),
@@ -408,7 +456,7 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
     let mut t = if !cli.desde_cero && cfg.checkpoint_path.exists() {
         let mut t = new_trainer_with_memory(cli, Memory::empty_shell())?;
         t.load_checkpoint_if_present()?;
-        warn_inactive_cli_flags(cli, &t, cli.cortex && t.cortex.is_some());
+        warn_inactive_cli_flags(cli, &t, true, cli.cortex && t.cortex.is_some());
         println!(
             "[Cerebro] Continuando '{}' ({} bytes aprendidos)",
             t.config.checkpoint_path.display(),
@@ -428,7 +476,7 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
             println!("[Cerebro] No hay cerebro guardado: se crea uno nuevo.");
         }
         let t = new_trainer(cli)?;
-        warn_inactive_cli_flags(cli, &t, false);
+        warn_inactive_cli_flags(cli, &t, false, false);
         t
     };
 
@@ -475,6 +523,12 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
 #[cfg(feature = "gpu")]
 fn train_cortex(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, cli: &Cli) -> Result<()> {
     let mut o = cortex_train::CortexOptions::default();
+    if let Some(v) = cli.capas {
+        o.layers = v;
+    }
+    if let Some(v) = cli.dim {
+        o.dim = v;
+    }
     if let Some(v) = cli.flujos {
         o.streams = v;
     }
@@ -565,12 +619,64 @@ fn cmd_medir(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn cmd_acoplar(cli: &Cli) -> Result<()> {
+    let cx_path = cli
+        .cortex_de
+        .as_ref()
+        .context("Uso: logos acoplar --cerebro <tablas.bin> --cortex-de <colab_crt3.bin> --salida <fusionado.bin>")?;
+    let out_path = cli
+        .salida
+        .as_ref()
+        .context("Falta --salida <ruta> (ej. --salida checkpoints/logos_crt3_local.bin)")?;
+    let mut t = trained_trainer(cli)?;
+    let tables_gib = t.memory.tables().approx_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    t.config.checkpoint_path = out_path.clone();
+    t.save_checkpoint()?;
+    let d = t.cortex.as_ref().expect("córtex acoplado").dims();
+    println!(
+        "[Acoplar] Guardado '{}' (tablas {:.2} GiB + Córtex {} capas x {} de '{}')",
+        out_path.display(),
+        tables_gib,
+        d.l,
+        d.d,
+        cx_path.display()
+    );
+    Ok(())
+}
+
 fn cmd_estado(cli: &Cli) -> Result<()> {
     let cfg = trainer_config(cli);
     println!("CEREBRO");
     if cfg.checkpoint_path.exists() {
-        match Memory::read_checkpoint_header(&cfg.checkpoint_path) {
-            Ok(steps) => println!("  {} — {} bytes aprendidos", cfg.checkpoint_path.display(), steps),
+        match Memory::read_checkpoint_summary(&cfg.checkpoint_path) {
+            Ok((steps, Some(hdr))) => {
+                let total_params = cortex::Layout::new(hdr.dims).total;
+                let tag = match hdr.format_version {
+                    3 => "CRT3",
+                    2 => "CRT2",
+                    _ => "CRTX",
+                };
+                let mode = if hdr.arch_flags & cortex::CRT3_FLAG_PURE_CORTEX != 0 {
+                    ", modo puro"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {} — {} bytes aprendidos | Córtex {} ({} capas x {}, q={}, {:.2}M params, paso {}{})",
+                    cfg.checkpoint_path.display(),
+                    steps,
+                    tag,
+                    hdr.dims.l,
+                    hdr.dims.d,
+                    hdr.dims.q,
+                    total_params as f64 / 1e6,
+                    hdr.adam_step,
+                    mode
+                );
+            }
+            Ok((steps, None)) => {
+                println!("  {} — {} bytes aprendidos (solo tablas)", cfg.checkpoint_path.display(), steps);
+            }
             Err(e) => println!("  {} — no se puede leer: {}", cfg.checkpoint_path.display(), e),
         }
     } else {
@@ -651,7 +757,11 @@ fn run() -> Result<()> {
         "preguntar" => {
             let q = cli.text.clone().context("Uso: logos preguntar \"tu pregunta\"")?;
             let mut t = trained_trainer(&cli)?;
-            let r = t.answer(&q, cli.largo.unwrap_or(2000), cli.detalles)?;
+            let max_len = cli.largo.unwrap_or(2000);
+            let r = match &cli.memoria {
+                Some(mem_ctx) => t.answer_with_memory(mem_ctx, &q, max_len, cli.detalles)?,
+                None => t.answer(&q, max_len, cli.detalles)?,
+            };
             println!("\nlogos> {}\n", r);
             if cli.ejecutar_rust {
                 trainer::compile_rust_block_if_present(&r);
@@ -670,6 +780,7 @@ fn run() -> Result<()> {
             let mut t = trained_trainer(&cli)?;
             t.diagnose(&mut sources, cli.muestras.unwrap_or(30), cli.ventana.unwrap_or(64))
         }
+        "acoplar" => cmd_acoplar(&cli),
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),
         other => bail!("Comando desconocido: '{}'. Usa `logos ayuda`.", other),
@@ -865,5 +976,76 @@ mod tests {
             .collect();
         assert!(!expected.is_empty());
         assert_eq!(mem.prompt_word_weights_cache, expected);
+    }
+
+    #[test]
+    fn test_memory_block_protocol_table_budget_and_o1_cortex_seek() -> Result<()> {
+        let dims = cortex::Dims { d: 24, l: 4, e: 8, f: 64, k: cortex::K_TABLES, q: 1 };
+        let mut cx = cortex::Cortex::new(dims, 31);
+        cx.adam_step = 123;
+        cx.params[7] = 0.42;
+
+        // 1. `[MEMORIA] ... [PREGUNTA] ... [RESPUESTA]` must isolate memory bytes from prompt words
+        //    and never contaminate `prompt_words` with `"respuesta"`.
+        let mut mem = Memory::with_table_divisor(2048);
+        let mut st = cortex::CortexState::new(dims);
+        trainer::read_input_into(
+            &mut mem,
+            Some((&cx, &mut st)),
+            "[MEMORIA] kaltsit raycull hipergrafo [PREGUNTA] que usa kaltsit? [RESPUESTA] ",
+        );
+        assert!(mem.has_memory_context);
+        assert!(!mem.in_memory_segment);
+        assert!(!mem.in_prompt_segment);
+        assert!(mem.in_response_segment);
+        assert_eq!(mem.memory_bytes, b"kaltsit raycull hipergrafo ".len());
+        assert_eq!(mem.prompt_words.len(), 2, "only 'usa' and 'kaltsit', no memory or [RESPUESTA] leakage");
+        assert!(st.q_cnt > 0.0);
+
+        // Empty `[PREGUNTA]  [RESPUESTA] ` baseline must match `"P:  R: "` (0 keywords, q_cnt == 0).
+        let mut st_empty = cortex::CortexState::new(dims);
+        trainer::read_input_into(&mut mem, Some((&cx, &mut st_empty)), "[PREGUNTA]  [RESPUESTA] ");
+        assert!(mem.in_response_segment);
+        assert!(mem.prompt_words.is_empty(), "empty [PREGUNTA] must not produce phantom keywords");
+        assert_eq!(st_empty.q_cnt, 0.0, "empty [PREGUNTA] must not accumulate protocol bytes into q");
+
+        // 2. Pure-Cortex mode (`--tablas-mb 0`): uniform scores, no table writes, tiny sparse footprint.
+        let mut pure = Memory::with_table_budget_mib(0);
+        assert!(!pure.tables_active);
+        assert!(pure.tables().is_minimal_empty());
+        let pre = pure.history;
+        pure.read_byte(b'x');
+        pure.apply_table_plasticity(&pre, b'x');
+        assert!(pure.tables().is_minimal_empty(), "pure-Cortex mode must skip table plasticity");
+        let sc = pure.component_scores(&pure.history);
+        let uniform = -(BYTE_VOCAB as f32).ln();
+        assert!((sc.c[0][b'x' as usize] - uniform).abs() < 1e-6);
+
+        // 3. O(1) seek-based `read_cortex_from_checkpoint` & `read_checkpoint_summary` must match
+        //    full `load_checkpoint` bit-for-bit on a scaled `--tablas-mb 80` + `CRT3` checkpoint.
+        let mut light = Memory::with_table_budget_mib(80);
+        assert!(light.tables_active);
+        for &b in b"P: hola gato R: miau\x03" {
+            let h = light.history;
+            light.read_byte(b);
+            light.apply_table_plasticity(&h, b);
+        }
+        let path = std::env::temp_dir().join("logos_crt3_seek_test.bin");
+        light.save_checkpoint(&path, Some(&|w: &mut dyn std::io::Write| cx.write_to(w)))?;
+
+        let (steps, hdr) = Memory::read_checkpoint_summary(&path)?;
+        assert_eq!(steps, light.total_steps_trained);
+        let hdr = hdr.expect("CRT3 header");
+        assert_eq!(hdr.format_version, 3);
+        assert_eq!(hdr.dims, dims);
+        assert_eq!(hdr.adam_step, 123);
+
+        let grafted = Memory::read_cortex_from_checkpoint(&path)?.expect("CRT3 cortex");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(grafted.dims(), dims);
+        assert_eq!(grafted.adam_step, 123);
+        assert_eq!(grafted.arch_flags, cx.arch_flags);
+        assert_eq!(grafted.params, cx.params);
+        Ok(())
     }
 }

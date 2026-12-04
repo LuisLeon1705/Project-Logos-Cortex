@@ -138,6 +138,16 @@ impl CountTable {
         read_f32s(r, &mut table.totals)?;
         Ok(table)
     }
+
+    fn skip_in<R: std::io::Seek>(rows: usize, r: &mut R) -> Result<()> {
+        let bytes = ((rows * VOCAB + rows) * std::mem::size_of::<f32>()) as i64;
+        r.seek(std::io::SeekFrom::Current(bytes))?;
+        Ok(())
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        (self.cells.len() + self.totals.len()) * std::mem::size_of::<f32>()
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -557,6 +567,35 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
         r.read_exact(&mut table.sketch)?;
         Ok(table)
     }
+
+    /// Skips a serialized sparse table without allocating its slots or sketch.
+    fn skip_in<R: Read + std::io::Seek>(r: &mut R) -> Result<()> {
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf)?;
+        let n_sets = u64::from_le_bytes(buf);
+        r.read_exact(&mut buf)?;
+        let sketch_len = u64::from_le_bytes(buf);
+        r.read_exact(&mut buf)?;
+        let _sketch_adds = u64::from_le_bytes(buf);
+        anyhow::ensure!(
+            n_sets > 0 && sketch_len.is_power_of_two(),
+            "tabla dispersa con geometría inválida en el checkpoint"
+        );
+        let skip = n_sets
+            .checked_mul(std::mem::size_of::<SlotSet<N, P, W>>() as u64)
+            .and_then(|x| x.checked_add(sketch_len))
+            .ok_or_else(|| anyhow::anyhow!("desbordamiento al saltar tabla dispersa"))?;
+        r.seek(std::io::SeekFrom::Current(skip as i64))?;
+        Ok(())
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of_val(self.sets.as_slice()) + self.sketch.len()
+    }
+
+    pub fn num_sets(&self) -> usize {
+        self.sets.len()
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -601,7 +640,7 @@ impl TableLog {
 
 impl ContextTables {
     /// Tables with the sparse budgets of [`SPARSE_BUDGET_MIB`] divided by `divisor`
-    /// (1 = the real 8 GiB brain; tests use a small fraction).
+    /// (1 = the real 11.2 GiB brain; tests use a small fraction).
     pub fn new(divisor: usize) -> Self {
         let mib = |i: usize| (SPARSE_BUDGET_MIB[i] << 20) / divisor.max(1);
         Self {
@@ -616,6 +655,70 @@ impl ContextTables {
             w2: Sparse9::new((WORD_BUDGET_MIB[0] << 20) / divisor.max(1)),
             wq: Sparse9::new((WORD_BUDGET_MIB[1] << 20) / divisor.max(1)),
         }
+    }
+
+    /// Tables scaled proportionally to fit within `total_mib` MiB (including the ~64.5 MiB
+    /// dense 1B/2B tables required by `LOGOS_C1`). Passing `0` allocates minimal 1-set sparse
+    /// tables (~1 KiB sparse overhead) for pure-Cortex training (e.g. Google Colab).
+    pub fn with_budget_mib(total_mib: usize) -> Self {
+        if total_mib == 0 {
+            return Self {
+                o1: CountTable::new(VOCAB),
+                o2: CountTable::new(VOCAB * VOCAB),
+                o4: Sparse20::new(0),
+                o7: Sparse9::new(0),
+                o12: Sparse4::new(0),
+                o24: Sparse4::new(0),
+                o48: Sparse4::new(0),
+                bridge: Sparse4::new(0),
+                w2: Sparse9::new(0),
+                wq: Sparse9::new(0),
+            };
+        }
+        const DENSE_MIB: usize = 65;
+        let sparse_total_bytes = total_mib.saturating_sub(DENSE_MIB) << 20;
+        let weight_sum: usize = SPARSE_BUDGET_MIB.iter().sum::<usize>() + WORD_BUDGET_MIB.iter().sum::<usize>();
+        let alloc = |w: usize| -> usize {
+            if sparse_total_bytes == 0 {
+                64 << 10
+            } else {
+                ((sparse_total_bytes as u128 * w as u128) / weight_sum as u128).max(64 << 10) as usize
+            }
+        };
+        Self {
+            o1: CountTable::new(VOCAB),
+            o2: CountTable::new(VOCAB * VOCAB),
+            o4: Sparse20::new(alloc(SPARSE_BUDGET_MIB[0])),
+            o7: Sparse9::new(alloc(SPARSE_BUDGET_MIB[1])),
+            o12: Sparse4::new(alloc(SPARSE_BUDGET_MIB[2])),
+            o24: Sparse4::new(alloc(SPARSE_BUDGET_MIB[3])),
+            o48: Sparse4::new(alloc(SPARSE_BUDGET_MIB[4])),
+            bridge: Sparse4::new(alloc(SPARSE_BUDGET_MIB[5])),
+            w2: Sparse9::new(alloc(WORD_BUDGET_MIB[0])),
+            wq: Sparse9::new(alloc(WORD_BUDGET_MIB[1])),
+        }
+    }
+
+    /// True when tables are minimal 1-set placeholders with zero learned counts (pure-Cortex).
+    pub fn is_minimal_empty(&self) -> bool {
+        self.o4.num_sets() <= 1
+            && self.o12.num_sets() <= 1
+            && self.bridge.num_sets() <= 1
+            && self.o1.totals.iter().all(|&t| t == 0.0)
+    }
+
+    /// Approximate heap memory occupied by all 10 tables, in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        self.o1.approx_bytes()
+            + self.o2.approx_bytes()
+            + self.o4.approx_bytes()
+            + self.o7.approx_bytes()
+            + self.o12.approx_bytes()
+            + self.o24.approx_bytes()
+            + self.o48.approx_bytes()
+            + self.bridge.approx_bytes()
+            + self.w2.approx_bytes()
+            + self.wq.approx_bytes()
     }
 
     /// Applies one change to table `t`.
@@ -710,6 +813,22 @@ impl ContextTables {
             w2: Sparse9::read_new(r)?,
             wq: Sparse9::read_new(r)?,
         })
+    }
+
+    /// Seeks past all 10 serialized tables in `r` without allocating them (used to inspect or
+    /// graft the trailing Cortex block in O(1) memory and time).
+    pub fn skip_all_in<R: Read + std::io::Seek>(r: &mut R) -> Result<()> {
+        CountTable::skip_in(VOCAB, r)?;
+        CountTable::skip_in(VOCAB * VOCAB, r)?;
+        Sparse20::skip_in(r)?;
+        Sparse9::skip_in(r)?;
+        Sparse4::skip_in(r)?;
+        Sparse4::skip_in(r)?;
+        Sparse4::skip_in(r)?;
+        Sparse4::skip_in(r)?;
+        Sparse9::skip_in(r)?;
+        Sparse9::skip_in(r)?;
+        Ok(())
     }
 }
 

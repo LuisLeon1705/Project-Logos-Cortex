@@ -10,6 +10,8 @@
 //!
 //! Sample protocol on the byte stream:
 //! - Conversational samples: `P: <prompt> R: <answer>` followed by [`END_OF_SAMPLE`].
+//! - External-memory conversational samples (Kaltsit / RayCull):
+//!   `[MEMORIA] <context> [PREGUNTA] <prompt> [RESPUESTA] <answer>` followed by [`END_OF_SAMPLE`].
 //! - Plain text samples (stories, code): `<text>` followed by [`END_OF_SAMPLE`].
 
 use crate::context_tables::{
@@ -19,7 +21,7 @@ use crate::context_tables::{
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -156,6 +158,9 @@ pub struct Memory {
     /// parallel readers during a round (`None` while detached during merges or before loading a
     /// checkpoint, avoiding dummy allocations); see [`ContextTables`].
     pub tables: Option<Arc<ContextTables>>,
+    /// When false (`--tablas-mb 0`, pure-Cortex mode), table lookups return uniform `-ln(256)`
+    /// and table plasticity is skipped.
+    pub tables_active: bool,
     /// While `Some`, learning writes table changes here instead of into `tables` (parallel
     /// readers; the log is applied after the round).
     pub table_log: Option<TableLog>,
@@ -181,9 +186,19 @@ pub struct Memory {
     pub conv_history: [u8; CONV_HISTORY_LEN],
     /// Pre-read snapshot of `conv_history` for causal table updates.
     pub prev_conv_history: [u8; CONV_HISTORY_LEN],
-    /// True while reading the prompt `P: ...` segment before ` R: `.
+    /// True while reading an external `[MEMORIA] ...` context block (Kaltsit / RayCull).
+    pub in_memory_segment: bool,
+    /// True for the entire turn whenever an external `[MEMORIA]` block preceded the question.
+    pub has_memory_context: bool,
+    /// Content bytes read inside the current `[MEMORIA]` block.
+    pub memory_bytes: usize,
+    /// True while reading the prompt `P: ...` or `[PREGUNTA] ...` segment before the answer marker.
     pub in_prompt_segment: bool,
-    /// True while reading the answer `R: ...` segment, until [`END_OF_SAMPLE`].
+    /// Content bytes read inside the current prompt segment.
+    pub prompt_bytes: usize,
+    /// Snapshot of `prompt_bytes` before a candidate response marker (` R: ` or `[RESPUESTA]`).
+    pub prompt_bytes_before_sep: usize,
+    /// True while reading the answer `R: ...` or `[RESPUESTA] ...` segment, until [`END_OF_SAMPLE`].
     pub in_response_segment: bool,
     /// Pre-read snapshot of `in_response_segment` for causal table updates.
     pub prev_in_response: bool,
@@ -192,11 +207,17 @@ pub struct Memory {
     pub word_len: usize,
     /// Distinct content-word hashes of the current prompt (empty-prompt fallback: raw hash).
     pub prompt_words: Vec<u64>,
+    /// Snapshot of `prompt_words.len()` before a candidate response marker so `[RESPUESTA]`
+    /// never leaves `"respuesta"` in `prompt_words`.
+    pub prompt_words_len_before_sep: usize,
     /// FNV-1a hash of every normalized alphanumeric byte of the current prompt.
     pub prompt_raw_hash: u64,
-    /// Snapshot of `prompt_raw_hash` taken right before a candidate `" R: "` separator (`' '` + `'R'`),
-    /// restored when `" R: "` closes the prompt so the `'R'` of the protocol never contaminates it.
+    /// Snapshot of `prompt_raw_hash` taken right before a candidate `" R: "` or `"[RESPUESTA]"`
+    /// separator, restored when the prompt closes so protocol bytes never contaminate it.
     pub prompt_raw_hash_before_sep: u64,
+    /// Optional external retrieval metadata (Kaltsit 3D hypergraph / RayCull signals) fed into
+    /// `CRT3` feature slots `60..64` (zero when unused).
+    pub external_memory_meta: [f32; 4],
     /// True once at least one real (non-protocol, non-leading-space) prompt byte has been read.
     pub prompt_has_content: bool,
     /// The prompt word with the highest learned rarity (0 = none), for the `wq` word table.
@@ -228,17 +249,24 @@ impl Memory {
     /// Empty shell without allocated context tables (`tables: None`), used before loading a
     /// checkpoint from disk so we never allocate 11.2 GiB just to discard it immediately.
     pub fn empty_shell() -> Self {
-        Self::from_tables(None)
+        Self::from_tables(None, true)
     }
 
     /// Memory whose sparse tables are 1/`divisor` of the real size (tests).
     pub fn with_table_divisor(divisor: usize) -> Self {
-        Self::from_tables(Some(Arc::new(ContextTables::new(divisor))))
+        Self::from_tables(Some(Arc::new(ContextTables::new(divisor))), true)
     }
 
-    fn from_tables(tables: Option<Arc<ContextTables>>) -> Self {
+    /// Memory whose context tables are scaled to fit in `total_mib` MiB. Passing `0` enables
+    /// pure-Cortex mode (`tables_active = false`, minimal placeholder tables).
+    pub fn with_table_budget_mib(total_mib: usize) -> Self {
+        Self::from_tables(Some(Arc::new(ContextTables::with_budget_mib(total_mib))), total_mib > 0)
+    }
+
+    fn from_tables(tables: Option<Arc<ContextTables>>, tables_active: bool) -> Self {
         Self {
             tables,
+            tables_active,
             table_log: None,
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
             word_df_log: None,
@@ -251,14 +279,21 @@ impl Memory {
             history: [b' '; HISTORY_LEN],
             conv_history: [b' '; CONV_HISTORY_LEN],
             prev_conv_history: [b' '; CONV_HISTORY_LEN],
+            in_memory_segment: false,
+            has_memory_context: false,
+            memory_bytes: 0,
             in_prompt_segment: false,
+            prompt_bytes: 0,
+            prompt_bytes_before_sep: 0,
             in_response_segment: false,
             prev_in_response: false,
             word_buf: [0u8; 24],
             word_len: 0,
             prompt_words: Vec::with_capacity(MAX_PROMPT_WORDS),
+            prompt_words_len_before_sep: 0,
             prompt_raw_hash: RAW_PROMPT_SEED,
             prompt_raw_hash_before_sep: RAW_PROMPT_SEED,
+            external_memory_meta: [0.0; 4],
             prompt_has_content: false,
             prompt_top_word: 0,
             prompt_word_weights_cache: Vec::with_capacity(MAX_PROMPT_WORDS),
@@ -435,13 +470,15 @@ impl Memory {
         self.prompt_top_word = best_w;
     }
 
-    /// Called when ` R: ` closes the prompt: restores `prompt_raw_hash` to before the separator's
-    /// `'R'`, applies the function-word-only fallback, counts each prompt word once in the
-    /// document-frequency table while learning, and caches the normalized IDF weights once for
-    /// the entire answer.
+    /// Called when ` R: ` or `[RESPUESTA]` closes the prompt: restores `prompt_raw_hash`,
+    /// `prompt_words`, and `prompt_bytes` to before the separator, applies the function-word-only
+    /// fallback, counts each prompt word once in the document-frequency table while learning,
+    /// and caches the normalized IDF weights once for the entire answer.
     fn close_prompt_segment(&mut self) {
         self.word_len = 0;
+        self.prompt_words.truncate(self.prompt_words_len_before_sep);
         self.prompt_raw_hash = self.prompt_raw_hash_before_sep;
+        self.prompt_bytes = self.prompt_bytes_before_sep;
         self.prompt_has_content = false;
         if self.prompt_words.is_empty() && self.prompt_raw_hash != RAW_PROMPT_SEED {
             // Prompt made only of function words (e.g. "que"): key it by its raw bytes
@@ -497,50 +534,136 @@ impl Memory {
         (w2, wq)
     }
 
+    /// True when `conv_history` ends with `<tag> ` or `<tag>\n`.
+    #[inline]
+    fn ends_with_tag(conv: &[u8; CONV_HISTORY_LEN], tag: &[u8]) -> bool {
+        let n = tag.len();
+        let last = conv[CONV_HISTORY_LEN - 1];
+        (last == b' ' || last == b'\n')
+            && &conv[CONV_HISTORY_LEN - 1 - n..CONV_HISTORY_LEN - 1] == tag
+    }
+
+    /// True when `conv_history` ends with an incomplete prefix of a response marker
+    /// (`" R"`, `" R:"`, or any prefix of `"[RESPUESTA]"`).
+    #[inline]
+    fn is_response_marker_prefix(conv: &[u8; CONV_HISTORY_LEN]) -> bool {
+        if conv.ends_with(b" R") || conv.ends_with(b" R:") {
+            return true;
+        }
+        const TAG: &[u8] = b"[RESPUESTA]";
+        let last = conv[CONV_HISTORY_LEN - 1];
+        if !TAG.contains(&last) {
+            return false;
+        }
+        for len in 1..=TAG.len() {
+            if conv[CONV_HISTORY_LEN - len..] == TAG[..len] {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resets per-prompt accumulators when entering `P: ` or `[PREGUNTA]`.
+    #[inline]
+    fn begin_prompt_segment(&mut self) {
+        self.in_prompt_segment = true;
+        self.prompt_has_content = false;
+        self.prompt_bytes = 0;
+        self.prompt_bytes_before_sep = 0;
+        self.word_len = 0;
+        self.prompt_words.clear();
+        self.prompt_words_len_before_sep = 0;
+        self.prompt_word_weights_cache.clear();
+        self.prompt_raw_hash = RAW_PROMPT_SEED;
+        self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
+        self.prompt_top_word = 0;
+    }
+
     /// True when the cortex's current input byte (`prev_byte`) belongs to real prompt content
-    /// (excluding the `"P: "` prefix, leading spaces of an empty prompt, and the `" R:"` separator).
+    /// (excluding `"P: "`/`"[PREGUNTA]"`, leading spaces of an empty prompt, and `" R:"`/`"[RESPUESTA]"`).
     #[inline]
     pub fn in_prompt_content(&self) -> bool {
         self.in_prompt_segment
             && self.prompt_has_content
-            && !self.conv_history.ends_with(b" R")
-            && !self.conv_history.ends_with(b" R:")
+            && !Self::is_response_marker_prefix(&self.conv_history)
     }
 
-    /// Updates `conv_history` and the prompt/answer segment state with byte `x`.
+    /// Updates `conv_history` and the memory/prompt/answer segment state with byte `x`.
     #[inline]
     pub fn update_conversational_topic_state(&mut self, prev_raw: u8, x: u8) {
         self.conv_history.copy_within(1..CONV_HISTORY_LEN, 0);
         self.conv_history[CONV_HISTORY_LEN - 1] = x;
 
         if x == END_OF_SAMPLE {
+            self.in_memory_segment = false;
+            self.has_memory_context = false;
+            self.memory_bytes = 0;
             self.in_prompt_segment = false;
+            self.prompt_bytes = 0;
+            self.prompt_bytes_before_sep = 0;
             self.in_response_segment = false;
             self.prompt_has_content = false;
+            self.prompt_words_len_before_sep = 0;
             self.prompt_word_weights_cache.clear();
+            self.external_memory_meta = [0.0; 4];
             self.word_len = 0;
             return;
         }
 
-        // Start of a `P: ` conversational prompt segment (never re-trigger mid-prompt or in answer)
-        if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: "
+        // Start of an external `[MEMORIA] ` / `[MEMORIA]\n` context block (Kaltsit / RayCull).
+        if !self.in_memory_segment
             && !self.in_prompt_segment
             && !self.in_response_segment
+            && Self::ends_with_tag(&self.conv_history, b"[MEMORIA]")
         {
-            self.in_prompt_segment = true;
-            self.prompt_has_content = false;
+            self.in_memory_segment = true;
+            self.has_memory_context = true;
+            self.memory_bytes = 0;
             self.word_len = 0;
             self.prompt_words.clear();
+            self.prompt_words_len_before_sep = 0;
             self.prompt_word_weights_cache.clear();
             self.prompt_raw_hash = RAW_PROMPT_SEED;
             self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
+            self.prompt_has_content = false;
+            self.prompt_bytes = 0;
+            self.prompt_bytes_before_sep = 0;
             self.prompt_top_word = 0;
             return;
         }
 
-        // Transition from `P: ...` into the ` R: ` answer segment
+        // Inside `[MEMORIA] ...`: transition to prompt on `[PREGUNTA] ` / `[PREGUNTA]\n` or `P: `.
+        if self.in_memory_segment {
+            if Self::ends_with_tag(&self.conv_history, b"[PREGUNTA]") {
+                self.in_memory_segment = false;
+                self.memory_bytes = self.memory_bytes.saturating_sub(b"[PREGUNTA]".len());
+                self.begin_prompt_segment();
+                return;
+            }
+            if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: " {
+                self.in_memory_segment = false;
+                self.memory_bytes = self.memory_bytes.saturating_sub(2);
+                self.begin_prompt_segment();
+                return;
+            }
+            self.memory_bytes += 1;
+            return;
+        }
+
+        // Start of a `P: ` or `[PREGUNTA] ` prompt segment (never re-trigger mid-prompt or in answer)
+        if !self.in_prompt_segment
+            && !self.in_response_segment
+            && (&self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: "
+                || Self::ends_with_tag(&self.conv_history, b"[PREGUNTA]"))
+        {
+            self.begin_prompt_segment();
+            return;
+        }
+
+        // Transition from prompt into the ` R: ` or `[RESPUESTA] ` answer segment
         if self.in_prompt_segment
-            && &self.conv_history[CONV_HISTORY_LEN - 4..CONV_HISTORY_LEN] == b" R: "
+            && (&self.conv_history[CONV_HISTORY_LEN - 4..CONV_HISTORY_LEN] == b" R: "
+                || Self::ends_with_tag(&self.conv_history, b"[RESPUESTA]"))
         {
             self.in_prompt_segment = false;
             self.in_response_segment = true;
@@ -549,14 +672,25 @@ impl Memory {
         }
 
         if self.in_prompt_segment {
-            let is_sep_prefix = self.conv_history.ends_with(b" R") || self.conv_history.ends_with(b" R:");
-            if x != b' ' && !is_sep_prefix {
+            let is_sep_prefix = Self::is_response_marker_prefix(&self.conv_history);
+            if x != b' ' && x != b'\n' && !is_sep_prefix {
                 self.prompt_has_content = true;
             }
-            // Snapshot hash before a potential `" R: "` separator so `'R'` never contaminates
-            // `prompt_raw_hash` if the prompt closes right after.
+            if self.prompt_has_content && !is_sep_prefix {
+                self.prompt_bytes += 1;
+            }
+            // Snapshot prompt accumulators right before a candidate `" R: "` or `"[RESPUESTA]"`
+            // separator so protocol bytes never contaminate `prompt_raw_hash` or `prompt_words`.
             if prev_raw == b' ' && x == b'R' {
                 self.prompt_raw_hash_before_sep = self.prompt_raw_hash;
+                self.prompt_words_len_before_sep = self.prompt_words.len();
+                self.prompt_bytes_before_sep = self.prompt_bytes;
+            } else if x == b'[' {
+                self.flush_topic_word();
+                self.prompt_raw_hash_before_sep = self.prompt_raw_hash;
+                self.prompt_words_len_before_sep = self.prompt_words.len();
+                self.prompt_bytes_before_sep = self.prompt_bytes;
+                return;
             }
             // Normalize UTF-8 Spanish accents (`0xC3 0x..`) into ASCII lowercase letters
             if prev_raw == 0xC3 {
@@ -597,14 +731,21 @@ impl Memory {
         self.history = [b' '; HISTORY_LEN];
         self.conv_history = [b' '; CONV_HISTORY_LEN];
         self.prev_conv_history = [b' '; CONV_HISTORY_LEN];
+        self.in_memory_segment = false;
+        self.has_memory_context = false;
+        self.memory_bytes = 0;
         self.in_prompt_segment = false;
+        self.prompt_bytes = 0;
+        self.prompt_bytes_before_sep = 0;
         self.in_response_segment = false;
         self.prev_in_response = false;
         self.word_len = 0;
         self.prompt_words.clear();
+        self.prompt_words_len_before_sep = 0;
         self.prompt_word_weights_cache.clear();
         self.prompt_raw_hash = RAW_PROMPT_SEED;
         self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
+        self.external_memory_meta = [0.0; 4];
         self.prompt_has_content = false;
         self.prompt_top_word = 0;
         self.brace_depth = 0;
@@ -664,83 +805,95 @@ impl Memory {
         let mut c = [[0.0f32; BYTE_VOCAB]; NUM_COMPONENTS];
         let prev1 = history[HISTORY_LEN - 1];
 
-        // Context tables, word model, and bridge: prefetch every sparse cache line up front
-        // so DRAM latency overlaps with dense 1B/2B log-probability work.
-        let keys = Self::context_keys(history, &self.conv_history);
-        let t = self.tables();
-        t.o4.prefetch(keys[2]);
-        t.o7.prefetch(keys[3]);
-        t.o12.prefetch(keys[4]);
-        t.o24.prefetch(keys[5]);
-        t.o48.prefetch(keys[6]);
-        let topic = if self.in_response_segment { self.prompt_top_word } else { 0 };
-        let (kw2, kwq) = Self::word_keys(&self.conv_history, topic);
-        t.w2.prefetch(kw2);
-        if topic != 0 {
-            t.wq.prefetch(kwq);
-        }
-        let weights: &[(u64, f32)] = if self.in_response_segment {
-            &self.prompt_word_weights_cache
+        let (order_set, conf_set, conf) = if !self.tables_active {
+            // Pure-Cortex mode (`--tablas-mb 0`): all 10 tables are uniform `-ln(256)` with zero
+            // cache traffic or hashing overhead.
+            let uniform = -(BYTE_VOCAB as f32).ln();
+            for idx in [0, 1, 2, 3, 4, 5, 6, C_BRIDGE, C_W2, C_WQ] {
+                c[idx] = [uniform; BYTE_VOCAB];
+            }
+            let os = self.in_response_segment as usize;
+            (os, os * 5, [0u8; 8])
         } else {
-            &[]
+            // Context tables, word model, and bridge: prefetch every sparse cache line up front
+            // so DRAM latency overlaps with dense 1B/2B log-probability work.
+            let keys = Self::context_keys(history, &self.conv_history);
+            let t = self.tables();
+            t.o4.prefetch(keys[2]);
+            t.o7.prefetch(keys[3]);
+            t.o12.prefetch(keys[4]);
+            t.o24.prefetch(keys[5]);
+            t.o48.prefetch(keys[6]);
+            let topic = if self.in_response_segment { self.prompt_top_word } else { 0 };
+            let (kw2, kwq) = Self::word_keys(&self.conv_history, topic);
+            t.w2.prefetch(kw2);
+            if topic != 0 {
+                t.wq.prefetch(kwq);
+            }
+            let weights: &[(u64, f32)] = if self.in_response_segment {
+                &self.prompt_word_weights_cache
+            } else {
+                &[]
+            };
+            let mut bkeys = [0u64; MAX_PROMPT_WORDS];
+            if !weights.is_empty() {
+                let ctx = Self::bridge_context_hash(history);
+                for (slot, &(w, _)) in bkeys.iter_mut().zip(weights.iter()) {
+                    let bk = Self::bridge_key(w, ctx);
+                    *slot = bk;
+                    t.bridge.prefetch(bk);
+                }
+            }
+            t.o1.log_probs(keys[0] as usize, &mut c[0]);
+            t.o2.log_probs(keys[1] as usize, &mut c[1]);
+            let conf5 = [
+                t.o4.log_probs(keys[2], &mut c[2]),
+                t.o7.log_probs(keys[3], &mut c[3]),
+                t.o12.log_probs(keys[4], &mut c[4]),
+                t.o24.log_probs(keys[5], &mut c[5]),
+                t.o48.log_probs(keys[6], &mut c[6]),
+            ];
+            let hits5 = conf5.map(|x| x > 0);
+            let longest = hits5.iter().rposition(|&h| h).map_or(0, |i| i + 1);
+            let order_set = 2 * longest + self.in_response_segment as usize;
+            let longest_conf = if longest == 0 { 0 } else { conf5[longest - 1] as usize - 1 };
+            let conf_set = order_set * 5 + longest_conf;
+            let mut conf = [conf5[0], conf5[1], conf5[2], conf5[3], conf5[4], 0, 0, 0];
+
+            // Per-word bridge: each prompt word that has been seen with the current answer
+            // context (last BRIDGE_CONTEXT_BYTES bytes) predicts the next byte; the predictions
+            // are averaged with the cached learned rarity as weight. Words whose (word, context)
+            // key is not in the table add nothing; if no word has it, the bridge is uniform.
+            let mut bridge_hit = false;
+            if !weights.is_empty() {
+                let mut mix = [0.0f32; BYTE_VOCAB];
+                let mut weight_hit = 0.0f32;
+                for (&bk, &(_, weight)) in bkeys.iter().zip(weights.iter()) {
+                    if t.bridge.add_probs(bk, weight, &mut mix) {
+                        weight_hit += weight;
+                    }
+                }
+                if weight_hit > 0.0 {
+                    bridge_hit = true;
+                    conf[5] = 1;
+                    for b in 0..BYTE_VOCAB {
+                        c[C_BRIDGE][b] = (mix[b] / weight_hit).max(1e-12).ln();
+                    }
+                }
+            }
+            if !bridge_hit {
+                c[C_BRIDGE] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
+            }
+
+            // Word model: two previous words, and previous word + the question's rarest word.
+            conf[6] = t.w2.log_probs(kw2, &mut c[C_W2]);
+            if topic != 0 {
+                conf[7] = t.wq.log_probs(kwq, &mut c[C_WQ]);
+            } else {
+                c[C_WQ] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
+            }
+            (order_set, conf_set, conf)
         };
-        let mut bkeys = [0u64; MAX_PROMPT_WORDS];
-        if !weights.is_empty() {
-            let ctx = Self::bridge_context_hash(history);
-            for (slot, &(w, _)) in bkeys.iter_mut().zip(weights.iter()) {
-                let bk = Self::bridge_key(w, ctx);
-                *slot = bk;
-                t.bridge.prefetch(bk);
-            }
-        }
-        t.o1.log_probs(keys[0] as usize, &mut c[0]);
-        t.o2.log_probs(keys[1] as usize, &mut c[1]);
-        let conf5 = [
-            t.o4.log_probs(keys[2], &mut c[2]),
-            t.o7.log_probs(keys[3], &mut c[3]),
-            t.o12.log_probs(keys[4], &mut c[4]),
-            t.o24.log_probs(keys[5], &mut c[5]),
-            t.o48.log_probs(keys[6], &mut c[6]),
-        ];
-        let hits5 = conf5.map(|x| x > 0);
-        let longest = hits5.iter().rposition(|&h| h).map_or(0, |i| i + 1);
-        let order_set = 2 * longest + self.in_response_segment as usize;
-        let longest_conf = if longest == 0 { 0 } else { conf5[longest - 1] as usize - 1 };
-        let conf_set = order_set * 5 + longest_conf;
-        let mut conf = [conf5[0], conf5[1], conf5[2], conf5[3], conf5[4], 0, 0, 0];
-
-        // Per-word bridge: each prompt word that has been seen with the current answer
-        // context (last BRIDGE_CONTEXT_BYTES bytes) predicts the next byte; the predictions
-        // are averaged with the cached learned rarity as weight. Words whose (word, context)
-        // key is not in the table add nothing; if no word has it, the bridge is uniform.
-        let mut bridge_hit = false;
-        if !weights.is_empty() {
-            let mut mix = [0.0f32; BYTE_VOCAB];
-            let mut weight_hit = 0.0f32;
-            for (&bk, &(_, weight)) in bkeys.iter().zip(weights.iter()) {
-                if t.bridge.add_probs(bk, weight, &mut mix) {
-                    weight_hit += weight;
-                }
-            }
-            if weight_hit > 0.0 {
-                bridge_hit = true;
-                conf[5] = 1;
-                for b in 0..BYTE_VOCAB {
-                    c[C_BRIDGE][b] = (mix[b] / weight_hit).max(1e-12).ln();
-                }
-            }
-        }
-        if !bridge_hit {
-            c[C_BRIDGE] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
-        }
-
-        // Word model: two previous words, and previous word + the question's rarest word.
-        conf[6] = t.w2.log_probs(kw2, &mut c[C_W2]);
-        if topic != 0 {
-            conf[7] = t.wq.log_probs(kwq, &mut c[C_WQ]);
-        } else {
-            c[C_WQ] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
-        }
 
         let brace_d = self.brace_depth;
         let paren_d = self.paren_depth;
@@ -837,6 +990,9 @@ impl Memory {
     /// `target_byte` gains [`TABLE_AMOUNT`] in the context it followed in every table, the word
     /// tables and (inside an answer) the bridge, under each prompt word.
     pub fn apply_table_plasticity(&mut self, pre_history: &[u8; HISTORY_LEN], target_byte: u8) {
+        if !self.tables_active {
+            return;
+        }
         let amount = TABLE_AMOUNT;
         let keys = Self::context_keys(pre_history, &self.prev_conv_history);
         const TABLES: [usize; 7] = [T_O1, T_O2, T_O4, T_O7, T_O12, T_O24, T_O48];
@@ -911,6 +1067,51 @@ impl Memory {
         Ok(u64::from_le_bytes(buf))
     }
 
+    /// Opens `path`, verifies `LOGOS_C1`, seeks past all tables and mixer arrays without
+    /// allocating them, and returns `(total_steps_trained, reader)` positioned at the optional
+    /// trailing Cortex block.
+    fn seek_to_cortex_block(path: &Path) -> Result<(u64, BufReader<File>)> {
+        let file = File::open(path).with_context(|| format!("No se pudo abrir {:?}", path))?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != CHECKPOINT_MAGIC {
+            anyhow::bail!("{:?} no es un cerebro de Logos-Cortex ({})", path, String::from_utf8_lossy(&magic));
+        }
+        let mut u64_buf = [0u8; 8];
+        r.read_exact(&mut u64_buf)?;
+        let steps = u64::from_le_bytes(u64_buf);
+        let pre_table_bytes = (HISTORY_LEN + CONV_HISTORY_LEN + BYTE_VOCAB * std::mem::size_of::<f32>()) as i64;
+        r.seek(SeekFrom::Current(pre_table_bytes))?;
+        ContextTables::skip_all_in(&mut r)?;
+        // word_df (f32 * WORD_DF_BUCKETS) + conversational_samples_seen (f64) + mixer_mode (u8) + mixer_lr (f32)
+        let post_table_bytes = (WORD_DF_BUCKETS * std::mem::size_of::<f32>() + 8 + 1 + 4) as i64;
+        r.seek(SeekFrom::Current(post_table_bytes))?;
+        let mut b4 = [0u8; 4];
+        r.read_exact(&mut b4)?;
+        let n_sets = u32::from_le_bytes(b4) as u64;
+        let mix_bytes = n_sets
+            .checked_mul((NUM_COMPONENTS * std::mem::size_of::<f32>()) as u64)
+            .ok_or_else(|| anyhow::anyhow!("desbordamiento al saltar mix_sets"))?;
+        r.seek(SeekFrom::Current(mix_bytes as i64))?;
+        Ok((steps, r))
+    }
+
+    /// Reads the step count and optional Cortex header of a checkpoint in O(1) RAM/time
+    /// (without loading the context tables).
+    pub fn read_checkpoint_summary(path: &Path) -> Result<(u64, Option<crate::cortex::CortexHeader>)> {
+        let (steps, mut r) = Self::seek_to_cortex_block(path)?;
+        let hdr = crate::cortex::Cortex::read_header_from(&mut r)?;
+        Ok((steps, hdr))
+    }
+
+    /// Loads ONLY the trailing Cortex block from a `LOGOS_C1` checkpoint in O(1) table RAM
+    /// (used to graft a Colab-trained `CRT3` Cortex onto local 11.2 GiB tables).
+    pub fn read_cortex_from_checkpoint(path: &Path) -> Result<Option<crate::cortex::Cortex>> {
+        let (_steps, mut r) = Self::seek_to_cortex_block(path)?;
+        crate::cortex::Cortex::read_from(&mut r)
+    }
+
     /// Loads a `LOGOS_C1` checkpoint and returns the reader positioned at the optional block
     /// that follows (the cortex weights, if any).
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<BufReader<File>> {
@@ -937,7 +1138,9 @@ impl Memory {
         self.prev_byte = self.history[HISTORY_LEN - 1];
         r.read_exact(&mut self.conv_history)?;
         read_f32_slice(&mut r, &mut self.empirical_byte_dist)?;
-        self.tables = Some(Arc::new(ContextTables::read_all_from(&mut r)?));
+        let loaded_tables = ContextTables::read_all_from(&mut r)?;
+        self.tables_active = !loaded_tables.is_minimal_empty();
+        self.tables = Some(Arc::new(loaded_tables));
         read_f32_slice(&mut r, &mut self.word_df)?;
         r.read_exact(&mut u64_buf)?;
         self.conversational_samples_seen = f64::from_le_bytes(u64_buf);
@@ -1057,15 +1260,22 @@ impl Memory {
         self.history = src.history;
         self.conv_history = src.conv_history;
         self.prev_conv_history = src.prev_conv_history;
+        self.in_memory_segment = src.in_memory_segment;
+        self.has_memory_context = src.has_memory_context;
+        self.memory_bytes = src.memory_bytes;
         self.in_prompt_segment = src.in_prompt_segment;
+        self.prompt_bytes = src.prompt_bytes;
+        self.prompt_bytes_before_sep = src.prompt_bytes_before_sep;
         self.in_response_segment = src.in_response_segment;
         self.prev_in_response = src.prev_in_response;
         self.word_buf = src.word_buf;
         self.word_len = src.word_len;
         self.prompt_words.clone_from(&src.prompt_words);
+        self.prompt_words_len_before_sep = src.prompt_words_len_before_sep;
         self.prompt_word_weights_cache.clone_from(&src.prompt_word_weights_cache);
         self.prompt_raw_hash = src.prompt_raw_hash;
         self.prompt_raw_hash_before_sep = src.prompt_raw_hash_before_sep;
+        self.external_memory_meta = src.external_memory_meta;
         self.prompt_has_content = src.prompt_has_content;
         self.prompt_top_word = src.prompt_top_word;
         self.brace_depth = src.brace_depth;
