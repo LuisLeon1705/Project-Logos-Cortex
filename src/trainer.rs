@@ -1326,14 +1326,30 @@ pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, p
     let lp_c = log_softmax(lc);
     let lp_u = log_softmax(lu);
     let end = END_OF_SAMPLE as usize;
+    let max_c = lp_c.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     let mut pot = [f32::NEG_INFINITY; BYTE_VOCAB];
+    // If the conditional model already picked `END_OF_SAMPLE` as its top prediction, respect
+    // the stop decision directly instead of letting a boosted continuation byte override `<= 0`
+    // log-probabilities and suppress natural closure.
+    if lp_c[end] >= max_c {
+        if plaus <= 0.0 {
+            return lp_c;
+        }
+        let thr = max_c + plaus.ln();
+        for b in 0..BYTE_VOCAB {
+            if lp_c[b] >= thr {
+                pot[b] = lp_c[b];
+            }
+        }
+        return pot;
+    }
     if plaus <= 0.0 {
         for b in 0..BYTE_VOCAB {
             pot[b] = if b == end { lp_c[b] } else { (1.0 + a) * lp_c[b] - a * lp_u[b] };
         }
         return pot;
     }
-    let thr = lp_c.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
+    let thr = max_c + plaus.ln();
     for b in 0..BYTE_VOCAB {
         if lp_c[b] >= thr {
             pot[b] = if b == end { lp_c[b] } else { (1.0 + a) * lp_c[b] - a * lp_u[b] };
@@ -1542,14 +1558,15 @@ pub(crate) fn generate_answer_rule(
             (Some((c, st)), Some(sc)) => cortex_potentials(c, mem, st, &probe_history, &mut feat, &mut logp, sc),
             _ => mem.predict(&probe_history),
         };
-        // Contrastive guidance on the question: (1+a) logits(with) - a logits(without), decayed
-        // inside each word according to `g.decay`.
-        let potentials = match (guide.as_mut(), cx.as_ref(), scratch.as_mut()) {
+        // Contrastive guidance on the question: (1+a) log_softmax(with) - a log_softmax(without),
+        // decayed inside each word according to `g.decay`.
+        let (potentials, effective_a) = match (guide.as_mut(), cx.as_ref(), scratch.as_mut()) {
             (Some(g), Some((c, _)), Some(sc)) if g.alpha > 0.0 && mem.in_response_segment => {
                 let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp, sc);
-                contrast(&raw_potentials, &lu, g.alpha * word_decay(&probe_history, g.decay), g.plaus)
+                let a = g.alpha * word_decay(&probe_history, g.decay);
+                (contrast(&raw_potentials, &lu, a, g.plaus), a)
             }
-            _ => raw_potentials,
+            _ => (raw_potentials, 0.0),
         };
         let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
         // Finite-only softmax stats for `p_end`: implausible bytes masked to -inf contribute 0
@@ -1571,10 +1588,10 @@ pub(crate) fn generate_answer_rule(
         }
         let end_allowed = out_bytes.len() >= rule.min_len && p_end >= rule.min_prob;
 
-        // Anti-loop penalty, scaled from the unmasked 256 logits of `raw_potentials` so that
-        // plausibility masking does not shrink the penalty scale. Masked (-inf) bytes are still
-        // skipped below so they can never beat a valid plausible candidate even after penalties.
-        let repeat_penalty = repeat_penalty_scale(&raw_potentials);
+        // Anti-loop penalty, scaled from the unmasked 256 logits of `raw_potentials` and matched
+        // to the `(1 + effective_a)` logit scale of contrastive guidance so boosted tokens cannot
+        // overwhelm the anti-loop penalty under `plaus > 0`. Masked (-inf) bytes are still skipped.
+        let repeat_penalty = (1.0 + effective_a) * repeat_penalty_scale(&raw_potentials);
 
         let mut best_b = b' ';
         let mut best_score = f32::NEG_INFINITY;
@@ -2184,6 +2201,23 @@ mod tests {
             "EOS was artificially suppressed by logit offset: eos={} vs 'a'={}",
             pot_same[end],
             pot_same[b'a' as usize]
+        );
+
+        // Balance check 1b: even if a lower-probability continuation token has a large
+        // contrastive ratio `P_c/P_u`, when `END_OF_SAMPLE` is already the conditional argmax,
+        // guidance must respect the stop decision (`pot[0x03] > pot['a']`).
+        let mut lc_stop = [-9.0f32; BYTE_VOCAB];
+        let mut lu_stop = [-9.0f32; BYTE_VOCAB];
+        lc_stop[end] = 0.0;
+        lc_stop[b'a' as usize] = -1.5;
+        lu_stop[end] = -0.5;
+        lu_stop[b'a' as usize] = -5.0;
+        let pot_stop = contrast(&lc_stop, &lu_stop, 2.0, GUIDE_PLAUSIBILITY);
+        assert!(
+            pot_stop[end] > pot_stop[b'a' as usize],
+            "EOS argmax was overridden by boosted continuation: eos={} vs 'a'={}",
+            pot_stop[end],
+            pot_stop[b'a' as usize]
         );
 
         // Balance check 2: when 'a' is the top conditional token and `lu[0x03]` plunges by -40,
