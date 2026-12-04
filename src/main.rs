@@ -325,8 +325,7 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
     Ok(sources)
 }
 
-fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
-    let mut memory = Memory::new();
+fn new_trainer_with_memory(cli: &Cli, mut memory: Memory) -> Result<LogosTrainer> {
     memory.mixer_mode = cli.mezcla.unwrap_or(memory::MixerMode::Confianza);
     if let Some(lr) = cli.mezcla_lr {
         memory.mixer_lr = lr;
@@ -358,9 +357,14 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     Ok(trainer)
 }
 
-/// Builds a trainer with the saved brain; fails with a clear message if there is none.
+fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
+    new_trainer_with_memory(cli, Memory::new())
+}
+
+/// Builds a trainer with the saved brain without pre-allocating empty 11.2 GiB tables first;
+/// fails with a clear message if no checkpoint exists.
 fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
-    let mut t = new_trainer(cli)?;
+    let mut t = new_trainer_with_memory(cli, Memory::empty_shell())?;
     if !t.load_checkpoint_if_present()? {
         bail!(
             "No hay cerebro entrenado en '{}'. Ejecuta `logos descargar` y luego `logos entrenar`.",
@@ -378,11 +382,10 @@ fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
 
 fn cmd_entrenar(cli: &Cli) -> Result<()> {
     let mut sources = open_sources(cli)?;
-    let mut t = new_trainer(cli)?;
-
-    if cli.desde_cero {
-        println!("[Cerebro] Empezando desde cero (el guardado anterior se sobrescribirá).");
-    } else if t.load_checkpoint_if_present()? {
+    let cfg = trainer_config(cli);
+    let mut t = if !cli.desde_cero && cfg.checkpoint_path.exists() {
+        let mut t = new_trainer_with_memory(cli, Memory::empty_shell())?;
+        t.load_checkpoint_if_present()?;
         println!(
             "[Cerebro] Continuando '{}' ({} bytes aprendidos)",
             t.config.checkpoint_path.display(),
@@ -394,9 +397,15 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
                 ws.source.skip(n)?;
             }
         }
+        t
     } else {
-        println!("[Cerebro] No hay cerebro guardado: se crea uno nuevo.");
-    }
+        if cli.desde_cero {
+            println!("[Cerebro] Empezando desde cero (el guardado anterior se sobrescribirá).");
+        } else {
+            println!("[Cerebro] No hay cerebro guardado: se crea uno nuevo.");
+        }
+        new_trainer(cli)?
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
@@ -653,17 +662,15 @@ mod tests {
         for &b in b"P: hola gato R: miau\x03" {
             mem1.read_byte(b);
         }
-        std::sync::Arc::get_mut(&mut mem1.tables)
-            .expect("unshared tables")
+        mem1.tables_mut()
             .update(crate::context_tables::T_O12, 12345, b'x', 1.0);
-        std::sync::Arc::get_mut(&mut mem1.tables)
-            .expect("unshared tables")
+        mem1.tables_mut()
             .update(crate::context_tables::T_W2, 777, b'z', 1.0);
         mem1.mix_sets[5][11] = 0.625;
         let ckpt_path = std::env::temp_dir().join("logos_cortex_test_brain_unit.bin");
         mem1.save_checkpoint(&ckpt_path, None)?;
 
-        let mut mem2 = Memory::with_table_divisor(1024);
+        let mut mem2 = Memory::empty_shell();
         drop(mem2.load_checkpoint(&ckpt_path)?);
         let _ = std::fs::remove_file(&ckpt_path);
 
@@ -672,9 +679,9 @@ mod tests {
         assert_eq!(mem1.word_df, mem2.word_df);
         assert_eq!(mem1.conversational_samples_seen, mem2.conversational_samples_seen);
         let mut lp = [0.0f32; BYTE_VOCAB];
-        assert!(mem2.tables.o12.log_probs(12345, &mut lp) > 0);
+        assert!(mem2.tables().o12.log_probs(12345, &mut lp) > 0);
         assert!(lp[b'x' as usize] > lp[b'y' as usize]);
-        assert!(mem2.tables.w2.log_probs(777, &mut lp) > 0);
+        assert!(mem2.tables().w2.log_probs(777, &mut lp) > 0);
         assert_eq!(mem2.mix_sets[5][11], 0.625);
         Ok(())
     }
@@ -783,7 +790,7 @@ mod tests {
             t.step(b);
         }
         let mut lp = [0.0f32; BYTE_VOCAB];
-        t.memory.tables.o1.log_probs(b'a' as usize, &mut lp);
+        t.memory.tables().o1.log_probs(b'a' as usize, &mut lp);
         assert!(lp[b'b' as usize] > lp[b'c' as usize]);
     }
 
@@ -811,5 +818,27 @@ mod tests {
         assert!(mem.in_response_segment);
         assert_eq!(mem.prompt_words.len(), 2, "mid-prompt 'P: ' must not wipe prompt_words");
         assert!(st2.q_cnt > 0.0, "non-empty prompt must accumulate into q");
+    }
+
+    #[test]
+    fn test_cached_prompt_word_weights_match_exact() {
+        let mut mem = Memory::with_table_divisor(1024);
+        for sample in ["P: gato negro duerme R: si\u{3}", "P: perro blanco corre R: si\u{3}", "P: gato corre R: ok\u{3}"] {
+            for b in sample.bytes() {
+                mem.read_byte(b);
+            }
+        }
+        mem.learning_enabled = false;
+        mem.reset_stream_state();
+        for b in "\u{3}P: gato blanco duerme R: ".bytes() {
+            mem.read_byte(b);
+        }
+        let expected: Vec<(u64, f32)> = mem
+            .prompt_word_weights()
+            .into_iter()
+            .map(|(w, x)| (w, x as f32))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(mem.prompt_word_weights_cache, expected);
     }
 }

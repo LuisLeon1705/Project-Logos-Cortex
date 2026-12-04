@@ -12,10 +12,10 @@
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::cortex::{Cortex, CortexState, K_TABLES, TABLE_NAMES};
+use crate::cortex::{Cortex, CortexScratch, CortexState, K_TABLES, TABLE_NAMES};
 use crate::datasets::collect_holdout_split;
-use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, HISTORY_LEN, Memory};
-use crate::trainer::{EndRule, GenAcc, LogosTrainer, StopReason, WeightedSource, ends_with_protocol_marker, generate_answer_rule, nll_at, read_input_into};
+use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, Memory};
+use crate::trainer::{EndRule, GUIDE_PLAUSIBILITY, GenAcc, Guide, GuideDecay, LogosTrainer, StopReason, WeightedSource, generate_answer_rule, nll_at, read_input_into};
 
 /// Answer stretches (bytes since ` R: `).
 const BUCKETS: [(usize, usize); 4] = [(0, 16), (16, 64), (64, 128), (128, usize::MAX)];
@@ -38,7 +38,7 @@ struct Rec {
     end_argmax: bool,
     prev: u8,
     target: u8,
-    gates: Vec<f32>,
+    gates: [f32; K_TABLES],
 }
 
 /// The bridge and palP tables (the ones keyed by the question) count as not found.
@@ -61,6 +61,7 @@ fn walk(base: &Memory, cx: &Cortex, question: &str, answer: &str, drop_q_tables:
     mem.read_byte(END_OF_SAMPLE);
     let dims = cx.dims();
     let mut st = CortexState::new(dims);
+    let mut scratch = CortexScratch::new(dims);
     let mut feat = vec![0.0f32; dims.f];
     let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
     let text = format!("P: {} R: {}", question, answer);
@@ -73,7 +74,11 @@ fn walk(base: &Memory, cx: &Cortex, question: &str, answer: &str, drop_q_tables:
             drop_question_tables(&mut scores);
         }
         let (prev, flags) = crate::cortex::step_inputs(&scores, &mem, &mut feat, &mut logp);
-        let (logits, _, gates) = cx.step_diag(&mut st, prev, &feat, &logp, flags);
+        let (logits, _) = cx.step_diag_with_scratch(&mut st, prev, &feat, &logp, flags, &mut scratch);
+        let mut gates = [0.0f32; K_TABLES];
+        for (dst, &src) in gates.iter_mut().zip(scratch.gates.iter()) {
+            *dst = src;
+        }
         let nll = nll_at(&logits, target, 1.0);
         let m = logits.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
         let z: f64 = logits.iter().map(|&v| ((v - m) as f64).exp()).sum();
@@ -360,10 +365,25 @@ impl LogosTrainer {
                     let mut mc = self.memory.clone();
                     let mut sc = CortexState::new(cx.dims());
                     read_input_into(&mut mc, Some((&cx, &mut sc)), &format!("P: {} R: ", q));
-                    let mut mu = self.memory.clone();
-                    let mut su = CortexState::new(cx.dims());
-                    read_input_into(&mut mu, Some((&cx, &mut su)), "P:  R: ");
-                    generate_guided(&cx, &mut mc, &mut sc, &mut mu, &mut su, alpha, word_start, 400)
+                    let mut uncond = if alpha > 0.0 {
+                        let mut mu = self.memory.clone();
+                        let mut su = CortexState::new(cx.dims());
+                        read_input_into(&mut mu, Some((&cx, &mut su)), "P:  R: ");
+                        Some((mu, su))
+                    } else {
+                        None
+                    };
+                    let guide = uncond.as_mut().map(|(m, s)| Guide {
+                        alpha,
+                        mem: m,
+                        st: s,
+                        decay: if word_start { GuideDecay::WordStartOnly } else { GuideDecay::Flat },
+                        rerank: 0,
+                        inhibit: 0.0,
+                        plaus: GUIDE_PLAUSIBILITY,
+                    });
+                    let (bytes, reason, _) = generate_answer_rule(&mut mc, Some((&cx, &mut sc)), 400, true, 0.0, self.seed, EndRule::default(), guide);
+                    (bytes, reason)
                 })
                 .collect();
             let mut acc = GenAcc::default();
@@ -395,88 +415,4 @@ impl LogosTrainer {
         }
         Ok(())
     }
-}
-
-/// Greedy generation guided by contrast with the question: each byte maximizes
-/// `(1 + alpha) * logits(with the question) - alpha * logits(without it)` (minus the same
-/// anti-loop penalty as normal generation). Both states read every chosen byte.
-fn generate_guided(
-    cx: &Cortex,
-    mc: &mut Memory,
-    sc: &mut CortexState,
-    mu: &mut Memory,
-    su: &mut CortexState,
-    alpha: f32,
-    word_start: bool,
-    max_len: usize,
-) -> (Vec<u8>, StopReason) {
-    let dims = cx.dims();
-    let mut feat = vec![0.0f32; dims.f];
-    let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
-    let (mut hc, mut hu) = (mc.history, mu.history);
-    let mut out: Vec<u8> = Vec::with_capacity(max_len);
-    let mut recent: Vec<(usize, u8)> = Vec::new();
-    for _ in 0..max_len {
-        let lc = crate::trainer::cortex_potentials(cx, mc, sc, &hc, &mut feat, &mut logp);
-        let lu = if alpha != 0.0 { crate::trainer::cortex_potentials(cx, mu, su, &hu, &mut feat, &mut logp) } else { [0.0f32; BYTE_VOCAB] };
-        let prev = hc[HISTORY_LEN - 1];
-        let at_word_start = !(prev.is_ascii_alphanumeric() || prev >= 0x80);
-        let a = if word_start && !at_word_start { 0.0 } else { alpha };
-        let pot = crate::trainer::contrast(&lc, &lu, a, crate::trainer::GUIDE_PLAUSIBILITY);
-        let bucket = crate::context_tables::context_key(&hc, 0x0C00_0000_0000_000C) as usize;
-        let mut max_p = f32::NEG_INFINITY;
-        let mut sum_p = 0.0f32;
-        let mut cnt_p = 0usize;
-        for &v in pot.iter() {
-            if v.is_finite() {
-                max_p = max_p.max(v);
-                sum_p += v;
-                cnt_p += 1;
-            }
-        }
-        let mean_p = if cnt_p > 0 { sum_p / cnt_p as f32 } else { 0.0 };
-        let penalty = if cnt_p > 1 { 0.5 * (max_p - mean_p).max(1e-3) } else { 0.0 };
-        let mut best = (b' ', f32::NEG_INFINITY);
-        for (b, &p) in pot.iter().enumerate() {
-            let c = b as u8;
-            if !p.is_finite() || (c < 0x20 && c != b'\n' && c != END_OF_SAMPLE) {
-                continue;
-            }
-            let mut w = p;
-            if c != b' ' && c != b'\n' {
-                w -= penalty * recent.iter().filter(|&&(pb, pc)| pb == bucket && pc == c).count() as f32;
-            }
-            if w > best.1 {
-                best = (c, w);
-            }
-        }
-        if !best.1.is_finite() {
-            for (b, &p) in lc.iter().enumerate() {
-                let c = b as u8;
-                if !p.is_finite() || (c < 0x20 && c != b'\n' && c != END_OF_SAMPLE) {
-                    continue;
-                }
-                if p > best.1 {
-                    best = (c, p);
-                }
-            }
-        }
-        let c = best.0;
-        if c == END_OF_SAMPLE {
-            return (out, StopReason::EndByte);
-        }
-        for (m, h) in [(&mut *mc, &mut hc), (&mut *mu, &mut hu)] {
-            m.update_delimiter_depth(c);
-            m.advance_generation_cursor(c);
-            h.copy_within(1..HISTORY_LEN, 0);
-            h[HISTORY_LEN - 1] = c;
-        }
-        out.push(c);
-        recent.push((bucket, c));
-        if ends_with_protocol_marker(&out) {
-            out.truncate(out.len() - 4);
-            return (out, StopReason::Marker);
-        }
-    }
-    (out, StopReason::Length)
 }

@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use cudarc::driver::{CudaContext, DeviceRepr, PinnedHostSlice, ValidAsZeroBits};
 use rayon::prelude::*;
 
-use crate::context_tables::{ContextTables, TableLog};
+use crate::context_tables::TableLog;
 use crate::cortex::{self, Cortex, Dims, FLAG_VALID, K_TABLES};
 use crate::cortex_gpu::{Batch, GpuCortex, Hyper};
 use crate::memory::{BYTE_VOCAB, Memory};
@@ -50,29 +51,39 @@ impl Default for CortexOptions {
     }
 }
 
-/// Inputs of one window for all streams, laid out micro-batch by micro-batch and time-major
-/// inside each one (`row = mb * (micro * window) + t * micro + j`).
+/// Allocates page-locked, CPU-cacheable host memory (`flags = 0`, NOT write-combined so host
+/// random writes and `flags`/`weight` reads stay fast) and initializes every element to `val`.
+fn alloc_pinned_filled<T: DeviceRepr + ValidAsZeroBits + Copy>(ctx: &Arc<CudaContext>, len: usize, val: T) -> Result<PinnedHostSlice<T>> {
+    // SAFETY: `alloc_pinned_with_flags` returns uninitialized page-locked host memory; we
+    // immediately initialize every element with `fill(val)` before returning it.
+    let mut buf = unsafe { ctx.alloc_pinned_with_flags::<T>(len, 0) }.context("no se pudo reservar memoria host pineada CUDA")?;
+    buf.as_mut_slice()?.fill(val);
+    Ok(buf)
+}
+
+/// Inputs of one window for all streams in CUDA page-locked host memory, laid out micro-batch
+/// by micro-batch and time-major inside each one (`row = mb * (micro * window) + t * micro + j`).
 struct HostWindow {
-    in_byte: Vec<i32>,
-    target: Vec<i32>,
-    flags: Vec<i32>,
-    feat: Vec<f32>,
-    logp: Vec<f32>,
-    weight: Vec<f32>,
+    in_byte: PinnedHostSlice<i32>,
+    target: PinnedHostSlice<i32>,
+    flags: PinnedHostSlice<i32>,
+    feat: PinnedHostSlice<f32>,
+    logp: PinnedHostSlice<f32>,
+    weight: PinnedHostSlice<f32>,
     bytes: u64,
 }
 
 impl HostWindow {
-    fn new(rows: usize, f: usize) -> Self {
-        Self {
-            in_byte: vec![0; rows],
-            target: vec![0; rows],
-            flags: vec![0; rows],
-            feat: vec![0.0; rows * f],
-            logp: vec![0.0; rows * K_TABLES * BYTE_VOCAB],
-            weight: vec![1.0; rows],
+    fn new(ctx: &Arc<CudaContext>, rows: usize, f: usize) -> Result<Self> {
+        Ok(Self {
+            in_byte: alloc_pinned_filled(ctx, rows, 0)?,
+            target: alloc_pinned_filled(ctx, rows, 0)?,
+            flags: alloc_pinned_filled(ctx, rows, 0)?,
+            feat: alloc_pinned_filled(ctx, rows * f, 0.0)?,
+            logp: alloc_pinned_filled(ctx, rows * K_TABLES * BYTE_VOCAB, 0.0)?,
+            weight: alloc_pinned_filled(ctx, rows, 1.0)?,
             bytes: 0,
-        }
+        })
     }
 }
 
@@ -82,11 +93,19 @@ struct SyncPtr<T>(*mut T);
 unsafe impl<T> Send for SyncPtr<T> {}
 unsafe impl<T> Sync for SyncPtr<T> {}
 
-/// Reads `window` bytes of every stream into `w` (see the module docs).
-fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, step0: u64) {
+/// Reads `window` bytes of every stream into `w` (skips the legacy linear mixer, which
+/// `--cortex` does not use).
+fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: &CortexOptions, dims: Dims, step0: u64) -> Result<()> {
     let (micro, window, f) = (opts.micro, opts.window, dims.f);
     let kv = K_TABLES * BYTE_VOCAB;
-    let ptrs = (SyncPtr(w.in_byte.as_mut_ptr()), SyncPtr(w.target.as_mut_ptr()), SyncPtr(w.flags.as_mut_ptr()), SyncPtr(w.feat.as_mut_ptr()), SyncPtr(w.logp.as_mut_ptr()), SyncPtr(w.weight.as_mut_ptr()));
+    let ptrs = (
+        SyncPtr(w.in_byte.as_mut_ptr()?),
+        SyncPtr(w.target.as_mut_ptr()?),
+        SyncPtr(w.flags.as_mut_ptr()?),
+        SyncPtr(w.feat.as_mut_ptr()?),
+        SyncPtr(w.logp.as_mut_ptr()?),
+        SyncPtr(w.weight.as_mut_ptr()?),
+    );
     let total: u64 = readers
         .par_iter_mut()
         .zip(carry.par_iter())
@@ -116,8 +135,6 @@ fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: 
                 };
                 let pre_history = mem.history;
                 let mut scores = mem.component_scores(&mem.history);
-                let pots = Memory::mix_components(&scores, &mem.active_mix(&scores));
-                mem.update_mixer(&scores, &pots, byte);
                 if opts.table_dropout > 0.0 && cortex::coin(opts.seed, s as u64, step0 + t as u64, opts.table_dropout) {
                     cortex::drop_long_contexts(&mut scores, mem.in_response_segment);
                 }
@@ -140,22 +157,23 @@ fn produce(readers: &mut [Memory], carry: &[Vec<u8>], w: &mut HostWindow, opts: 
         })
         .sum();
     w.bytes = total;
+    Ok(())
 }
 
 /// Applies the table logs of every reader and merges the rest of what they learned.
-fn merge(base: &mut Memory, readers: &mut [Memory], placeholder: &Arc<ContextTables>, round_bytes: u64) {
+fn merge(base: &mut Memory, readers: &mut [Memory]) {
     let mut logs: Vec<TableLog> = Vec::with_capacity(readers.len());
     for r in readers.iter_mut() {
         logs.push(r.table_log.take().unwrap_or_default());
-        r.tables = Arc::clone(placeholder);
+        r.tables = None;
     }
     {
         let refs: Vec<&TableLog> = logs.iter().collect();
-        Arc::get_mut(&mut base.tables).expect("las tablas siguen compartidas al fusionar").apply_logs(&refs);
+        base.tables_mut().apply_logs(&refs);
     }
     {
         let refs: Vec<&Memory> = readers.iter().collect();
-        base.merge_stream_learning(&refs, round_bytes);
+        base.merge_stream_learning(&refs);
     }
     let mut touched: Vec<u32> = readers.iter().flat_map(|r| r.word_df_log.as_deref().unwrap_or(&[]).iter().copied()).collect();
     touched.sort_unstable();
@@ -164,7 +182,7 @@ fn merge(base: &mut Memory, readers: &mut [Memory], placeholder: &Arc<ContextTab
     readers.par_iter_mut().zip(logs.into_par_iter()).for_each(|(r, mut log)| {
         log.clear();
         r.table_log = Some(log);
-        r.tables = Arc::clone(&b.tables);
+        r.tables = b.tables.clone();
         r.copy_stream_learning_from(b, &touched);
     });
 }
@@ -189,10 +207,9 @@ impl LogosTrainer {
                 m
             })
             .collect();
-        let placeholder = Arc::new(ContextTables::new(1 << 16));
         let mut carry: Vec<Vec<u8>> = vec![Vec::new(); opts.streams];
-        let mut cur = HostWindow::new(rows, dims.f);
-        let mut next = HostWindow::new(rows, dims.f);
+        let mut cur = HostWindow::new(gpu.context(), rows, dims.f)?;
+        let mut next = HostWindow::new(gpu.context(), rows, dims.f)?;
 
         println!("==========================================================================================");
         println!(
@@ -241,12 +258,12 @@ impl LogosTrainer {
         // First window.
         data_left &= refill(&mut carry, sources, &mut handed_out, start.elapsed())?;
         let t0 = Instant::now();
-        produce(&mut readers, &carry, &mut cur, &opts, dims, 0);
+        produce(&mut readers, &carry, &mut cur, &opts, dims, 0)?;
         for c in carry.iter_mut() {
             let k = opts.window.min(c.len());
             c.drain(..k);
         }
-        merge(&mut self.memory, &mut readers, &placeholder, cur.bytes);
+        merge(&mut self.memory, &mut readers);
         t_cpu += t0.elapsed().as_secs_f64();
 
         loop {
@@ -271,41 +288,50 @@ impl LogosTrainer {
                     let readers = &mut readers;
                     let carry = &carry;
                     let next = &mut next;
-                    Some(scope.spawn(move || {
+                    Some(scope.spawn(move || -> Result<f64> {
                         let t = Instant::now();
-                        produce(readers, carry, next, &opts, dims, step0);
-                        t.elapsed().as_secs_f64()
+                        produce(readers, carry, next, &opts, dims, step0)?;
+                        Ok(t.elapsed().as_secs_f64())
                     }))
                 } else {
                     None
                 };
                 let tg = Instant::now();
-                let mut res: Result<()> = Ok(());
-                for mb in 0..n_mb {
-                    let r = mb * mb_rows..(mb + 1) * mb_rows;
-                    let batch = Batch {
-                        in_byte: &cur.in_byte[r.clone()],
-                        target: &cur.target[r.clone()],
-                        flags: &cur.flags[r.clone()],
-                        feat: &cur.feat[r.start * dims.f..r.end * dims.f],
-                        logp: &cur.logp[r.start * K_TABLES * BYTE_VOCAB..r.end * K_TABLES * BYTE_VOCAB],
-                        weight: &cur.weight[r.clone()],
-                    };
-                    if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
-                        continue;
+                let mut res: Result<()> = (|| -> Result<()> {
+                    let cur_in_byte = cur.in_byte.as_slice()?;
+                    let cur_target = cur.target.as_slice()?;
+                    let cur_flags = cur.flags.as_slice()?;
+                    let cur_feat = cur.feat.as_slice()?;
+                    let cur_logp = cur.logp.as_slice()?;
+                    let cur_weight = cur.weight.as_slice()?;
+                    for mb in 0..n_mb {
+                        let r = mb * mb_rows..(mb + 1) * mb_rows;
+                        let batch = Batch {
+                            in_byte: &cur_in_byte[r.clone()],
+                            target: &cur_target[r.clone()],
+                            flags: &cur_flags[r.clone()],
+                            feat: &cur_feat[r.start * dims.f..r.end * dims.f],
+                            logp: &cur_logp[r.start * K_TABLES * BYTE_VOCAB..r.end * K_TABLES * BYTE_VOCAB],
+                            weight: &cur_weight[r.clone()],
+                        };
+                        if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
+                            continue;
+                        }
+                        let warm = ((gpu.step_count + 1) as f32 / opts.warmup.max(1) as f32).min(1.0);
+                        gpu.forward_backward(mb, &batch)?;
+                        gpu.optimizer_step(base_lr * warm * decay)?;
                     }
-                    let warm = ((gpu.step_count + 1) as f32 / opts.warmup.max(1) as f32).min(1.0);
-                    res = gpu.forward_backward(mb, &batch).and_then(|_| gpu.optimizer_step(base_lr * warm * decay));
-                    if res.is_err() {
-                        break;
-                    }
-                }
+                    Ok(())
+                })();
                 if res.is_ok() {
                     res = gpu.synchronize();
                 }
                 let g = tg.elapsed().as_secs_f64();
                 let c: Result<f64> = match producer {
-                    Some(h) => h.join().map_err(|_| anyhow::anyhow!("el hilo productor de CPU terminó con pánico")),
+                    Some(h) => h
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("el hilo productor de CPU terminó con pánico"))
+                        .and_then(|r| r),
                     None => Ok(0.0),
                 };
                 (res.map(|_| g), c)
@@ -321,7 +347,7 @@ impl LogosTrainer {
                     c.drain(..k);
                 }
                 let tm = Instant::now();
-                merge(&mut self.memory, &mut readers, &placeholder, next.bytes);
+                merge(&mut self.memory, &mut readers);
                 t_merge += tm.elapsed().as_secs_f64();
                 std::mem::swap(&mut cur, &mut next);
             } else {
@@ -388,6 +414,34 @@ impl LogosTrainer {
             gpu.step_count
         );
         println!("==========================================================================================");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_host_window_feeds_gpu_forward_backward() -> Result<()> {
+        let dims = Dims { d: 8, l: 1, e: 4, f: 64, k: K_TABLES, q: 1 };
+        let c = Cortex::new(dims, 23);
+        let (bm, t) = (2, 4);
+        let mut gpu = GpuCortex::new(&c, bm, bm, t, Hyper::default(), false)?;
+        let mut win = HostWindow::new(gpu.context(), bm * t, dims.f)?;
+        win.flags.as_mut_slice()?.fill(FLAG_VALID);
+        let batch = Batch {
+            in_byte: win.in_byte.as_slice()?,
+            target: win.target.as_slice()?,
+            flags: win.flags.as_slice()?,
+            feat: win.feat.as_slice()?,
+            logp: win.logp.as_slice()?,
+            weight: win.weight.as_slice()?,
+        };
+        gpu.forward_backward(0, &batch)?;
+        gpu.synchronize()?;
+        let stats = gpu.take_stats()?;
+        assert!(stats.bpb.is_finite() && stats.bpb > 0.0);
         Ok(())
     }
 }

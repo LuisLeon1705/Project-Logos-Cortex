@@ -167,6 +167,39 @@ impl CortexState {
     }
 }
 
+/// Reusable scratch buffers for CPU forward steps (zero heap allocations per byte).
+#[derive(Clone)]
+pub struct CortexScratch {
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub a: Vec<f32>,
+    pub gx: Vec<f32>,
+    pub gh: Vec<f32>,
+    pub q: Vec<f32>,
+    pub yq: Vec<f32>,
+    pub h: Vec<f32>,
+    pub graw: Vec<f32>,
+    pub gates: Vec<f32>,
+}
+
+impl CortexScratch {
+    pub fn new(dims: Dims) -> Self {
+        let g = dims.g();
+        Self {
+            x: vec![0.0; dims.e + dims.f],
+            y: vec![0.0; dims.d],
+            a: vec![0.0; dims.d],
+            gx: vec![0.0; g],
+            gh: vec![0.0; g],
+            q: vec![0.0; dims.d],
+            yq: vec![0.0; dims.d],
+            h: vec![0.0; dims.d],
+            graw: vec![0.0; dims.k],
+            gates: vec![0.0; dims.k],
+        }
+    }
+}
+
 /// Deterministic uniform numbers in [-1, 1) (SplitMix64; no `rand`).
 struct SplitMix(u64);
 impl SplitMix {
@@ -246,15 +279,57 @@ impl Cortex {
         self.step_full(state, in_byte, feat, logp, flags).0
     }
 
+    /// Zero-allocation CPU forward step using reusable `scratch` buffers.
+    pub fn step_with_scratch(
+        &self,
+        state: &mut CortexState,
+        in_byte: u8,
+        feat: &[f32],
+        logp: &[f32],
+        flags: i32,
+        scratch: &mut CortexScratch,
+    ) -> [f32; BYTE_VOCAB] {
+        self.step_diag_with_scratch(state, in_byte, feat, logp, flags, scratch).0
+    }
+
     /// Like [`Self::step`], also returning the cortex's own head (`W_out h + b_out`, without
     /// the tables).
     pub fn step_full(&self, state: &mut CortexState, in_byte: u8, feat: &[f32], logp: &[f32], flags: i32) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB]) {
-        let (full, own, _) = self.step_diag(state, in_byte, feat, logp, flags);
-        (full, own)
+        let mut scratch = CortexScratch::new(self.layout.dims);
+        self.step_diag_with_scratch(state, in_byte, feat, logp, flags, &mut scratch)
+    }
+
+    /// Zero-allocation [`Self::step_full`] using reusable `scratch` buffers.
+    pub fn step_full_with_scratch(
+        &self,
+        state: &mut CortexState,
+        in_byte: u8,
+        feat: &[f32],
+        logp: &[f32],
+        flags: i32,
+        scratch: &mut CortexScratch,
+    ) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB]) {
+        self.step_diag_with_scratch(state, in_byte, feat, logp, flags, scratch)
     }
 
     /// Like [`Self::step_full`], also returning the table gates `g_k` (diagnostics).
     pub fn step_diag(&self, state: &mut CortexState, in_byte: u8, feat: &[f32], logp: &[f32], flags: i32) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB], Vec<f32>) {
+        let mut scratch = CortexScratch::new(self.layout.dims);
+        let (logits, own) = self.step_diag_with_scratch(state, in_byte, feat, logp, flags, &mut scratch);
+        (logits, own, scratch.gates)
+    }
+
+    /// Zero-allocation CPU forward step: writes the table gates `g_k` into `scratch.gates` and
+    /// returns `(logits, own_head)` without heap allocations.
+    pub fn step_diag_with_scratch(
+        &self,
+        state: &mut CortexState,
+        in_byte: u8,
+        feat: &[f32],
+        logp: &[f32],
+        flags: i32,
+        sc: &mut CortexScratch,
+    ) -> ([f32; BYTE_VOCAB], [f32; BYTE_VOCAB]) {
         let lay = &self.layout;
         let Dims { d, e, f, k, .. } = lay.dims;
         let g = 3 * d;
@@ -266,28 +341,23 @@ impl Cortex {
             state.q_cnt = 0.0;
         }
         // Input.
-        let mut x = vec![0.0f32; e + f];
-        x[..e].copy_from_slice(&p[lay.emb + in_byte as usize * e..lay.emb + (in_byte as usize + 1) * e]);
-        x[e..].copy_from_slice(&feat[..f]);
-        let mut y = vec![0.0f32; d];
-        gemv(&p[lay.w_in..lay.w_in + d * (e + f)], &x, &mut y);
+        sc.x[..e].copy_from_slice(&p[lay.emb + in_byte as usize * e..lay.emb + (in_byte as usize + 1) * e]);
+        sc.x[e..e + f].copy_from_slice(&feat[..f]);
+        gemv(&p[lay.w_in..lay.w_in + d * (e + f)], &sc.x[..e + f], &mut sc.y[..d]);
         for i in 0..d {
-            y[i] += p[lay.b_in + i];
+            sc.y[i] += p[lay.b_in + i];
         }
-        let mut a = vec![0.0f32; d];
-        let mut gx = vec![0.0f32; g];
-        let mut gh = vec![0.0f32; g];
         for (li, lo) in lay.layers.iter().enumerate() {
-            layer_norm(&y, &p[lo.ln_g..lo.ln_g + d], &p[lo.ln_b..lo.ln_b + d], &mut a);
-            gemv(&p[lo.w_x..lo.w_x + g * d], &a, &mut gx);
+            layer_norm(&sc.y[..d], &p[lo.ln_g..lo.ln_g + d], &p[lo.ln_b..lo.ln_b + d], &mut sc.a[..d]);
+            gemv(&p[lo.w_x..lo.w_x + g * d], &sc.a[..d], &mut sc.gx[..g]);
             let s = &mut state.s[li * d..(li + 1) * d];
-            gemv(&p[lo.w_h..lo.w_h + g * d], s, &mut gh);
+            gemv(&p[lo.w_h..lo.w_h + g * d], s, &mut sc.gh[..g]);
             for i in 0..d {
-                let r = sigmoid(gx[i] + p[lo.b_x + i] + gh[i] + p[lo.b_h + i]);
-                let z = sigmoid(gx[d + i] + p[lo.b_x + d + i] + gh[d + i] + p[lo.b_h + d + i]);
-                let n = (gx[2 * d + i] + p[lo.b_x + 2 * d + i] + r * (gh[2 * d + i] + p[lo.b_h + 2 * d + i])).tanh();
+                let r = sigmoid(sc.gx[i] + p[lo.b_x + i] + sc.gh[i] + p[lo.b_h + i]);
+                let z = sigmoid(sc.gx[d + i] + p[lo.b_x + d + i] + sc.gh[d + i] + p[lo.b_h + d + i]);
+                let n = (sc.gx[2 * d + i] + p[lo.b_x + 2 * d + i] + r * (sc.gh[2 * d + i] + p[lo.b_h + 2 * d + i])).tanh();
                 s[i] = (1.0 - z) * n + z * s[i];
-                y[i] += s[i];
+                sc.y[i] += s[i];
             }
             if li == 0 && flags & FLAG_PROMPT != 0 {
                 for i in 0..d {
@@ -296,35 +366,33 @@ impl Cortex {
                 state.q_cnt += 1.0;
             }
             if li < lay.dims.q && flags & FLAG_RESP != 0 && state.q_cnt > 0.0 {
-                let q: Vec<f32> = state.q_sum.iter().map(|v| v / state.q_cnt).collect();
-                let mut yq = vec![0.0f32; d];
-                let wq = lay.w_q + li * d * d;
-                gemv(&p[wq..wq + d * d], &q, &mut yq);
                 for i in 0..d {
-                    y[i] += yq[i];
+                    sc.q[i] = state.q_sum[i] / state.q_cnt;
+                }
+                let wq = lay.w_q + li * d * d;
+                gemv(&p[wq..wq + d * d], &sc.q[..d], &mut sc.yq[..d]);
+                for i in 0..d {
+                    sc.y[i] += sc.yq[i];
                 }
             }
         }
-        let mut h = vec![0.0f32; d];
-        layer_norm(&y, &p[lay.lno_g..lay.lno_g + d], &p[lay.lno_b..lay.lno_b + d], &mut h);
+        layer_norm(&sc.y[..d], &p[lay.lno_g..lay.lno_g + d], &p[lay.lno_b..lay.lno_b + d], &mut sc.h[..d]);
         let mut logits = [0.0f32; BYTE_VOCAB];
-        gemv(&p[lay.w_out..lay.w_out + BYTE_VOCAB * d], &h, &mut logits);
-        let mut graw = vec![0.0f32; k];
-        gemv(&p[lay.w_g..lay.w_g + k * d], &h, &mut graw);
+        gemv(&p[lay.w_out..lay.w_out + BYTE_VOCAB * d], &sc.h[..d], &mut logits);
+        gemv(&p[lay.w_g..lay.w_g + k * d], &sc.h[..d], &mut sc.graw[..k]);
         for b in 0..BYTE_VOCAB {
             logits[b] += p[lay.b_out + b];
         }
         let own = logits;
-        let mut gates = vec![0.0f32; k];
         for kk in 0..k {
-            let gk = softplus(graw[kk] + p[lay.b_g + kk]);
-            gates[kk] = gk;
+            let gk = softplus(sc.graw[kk] + p[lay.b_g + kk]);
+            sc.gates[kk] = gk;
             let row = &logp[kk * BYTE_VOCAB..(kk + 1) * BYTE_VOCAB];
             for b in 0..BYTE_VOCAB {
                 logits[b] += gk * row[b];
             }
         }
-        (logits, own, gates)
+        (logits, own)
     }
 
     /// Writes the cortex block (dims, parameters, AdamW state).
@@ -531,5 +599,61 @@ mod tests {
         assert_eq!(r.adam_m[5], 0.25);
         assert_eq!(r.adam_step, 42);
         Ok(())
+    }
+
+    #[test]
+    fn scratch_forward_is_bit_for_bit_identical_to_step_diag() {
+        let dims = Dims { d: 32, l: 3, e: 16, f: 64, k: K_TABLES, q: 2 };
+        let mut c = Cortex::new(dims, 17);
+        // Populate w_q, w_out, w_g with deterministic non-zero weights so every path is exercised.
+        let mut rng = SplitMix(0x1234_5678_9ABC_DEF0);
+        let lay = c.layout.clone();
+        for range in [
+            lay.w_q..lay.w_q + dims.q * dims.d * dims.d,
+            lay.w_out..lay.w_out + BYTE_VOCAB * dims.d,
+            lay.w_g..lay.w_g + dims.k * dims.d,
+        ] {
+            for idx in range {
+                c.params[idx] = 0.25 * rng.next();
+            }
+        }
+        let mut st_ref = CortexState::new(dims);
+        let mut st_sc = CortexState::new(dims);
+        let mut scratch = CortexScratch::new(dims);
+        let mut feat = vec![0.0f32; dims.f];
+        let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
+
+        for step in 0..20usize {
+            let in_byte = ((step * 37 + 11) % 256) as u8;
+            for x in &mut feat {
+                *x = 0.5 * rng.next();
+            }
+            for x in &mut logp {
+                *x = -((rng.next() * 0.5 + 0.5) * 6.0);
+            }
+            let flags = match step {
+                0 | 12 => FLAG_VALID | FLAG_RESET | FLAG_PROMPT,
+                1..=5 | 13..=15 => FLAG_VALID | FLAG_PROMPT,
+                _ => FLAG_VALID | FLAG_RESP,
+            };
+            let (ref_logits, ref_own, ref_gates) = c.step_diag(&mut st_ref, in_byte, &feat, &logp, flags);
+            let (sc_logits, sc_own) = c.step_diag_with_scratch(&mut st_sc, in_byte, &feat, &logp, flags, &mut scratch);
+
+            for b in 0..BYTE_VOCAB {
+                assert_eq!(ref_logits[b].to_bits(), sc_logits[b].to_bits(), "step {step} logits[{b}] mismatch");
+                assert_eq!(ref_own[b].to_bits(), sc_own[b].to_bits(), "step {step} own[{b}] mismatch");
+            }
+            assert_eq!(ref_gates.len(), scratch.gates.len());
+            for kk in 0..dims.k {
+                assert_eq!(ref_gates[kk].to_bits(), scratch.gates[kk].to_bits(), "step {step} gate[{kk}] mismatch");
+            }
+            for i in 0..st_ref.s.len() {
+                assert_eq!(st_ref.s[i].to_bits(), st_sc.s[i].to_bits(), "step {step} s[{i}] mismatch");
+            }
+            for i in 0..st_ref.q_sum.len() {
+                assert_eq!(st_ref.q_sum[i].to_bits(), st_sc.q_sum[i].to_bits(), "step {step} q_sum[{i}] mismatch");
+            }
+            assert_eq!(st_ref.q_cnt.to_bits(), st_sc.q_cnt.to_bits(), "step {step} q_cnt mismatch");
+        }
     }
 }

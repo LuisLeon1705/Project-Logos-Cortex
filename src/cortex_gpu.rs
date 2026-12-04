@@ -215,9 +215,12 @@ impl GpuCortex {
         let (g, xd) = (dims.g(), dims.x());
         let n = bm * t;
         let cuda = CudaContext::new(0).context("no hay GPU CUDA disponible")?;
+        let (major, minor) = cuda.compute_capability().context("no se pudo consultar la compute capability CUDA")?;
         let stream = cuda.default_stream();
-        let opts = CompileOptions { arch: Some("sm_86"), ..Default::default() };
-        let ptx = compile_ptx_with_opts(KERNELS, opts).context("NVRTC no pudo compilar los kernels del Córtex")?;
+        let arch_flag = format!("--gpu-architecture=compute_{major}{minor}");
+        let opts = CompileOptions { options: vec![arch_flag], ..Default::default() };
+        let ptx = compile_ptx_with_opts(KERNELS, opts)
+            .with_context(|| format!("NVRTC no pudo compilar los kernels del Córtex para compute_{major}{minor}"))?;
         let module = cuda.load_module(ptx)?;
         let load = |name: &str| module.load_function(name).with_context(|| format!("kernel {name}"));
         let funcs = Funcs {
@@ -240,7 +243,7 @@ impl GpuCortex {
             adamw: load("adamw")?,
         };
         let blas = CudaBlas::new(stream.clone())?;
-        if tf32 {
+        if tf32 && major >= 8 {
             unsafe {
                 cublasSetMathMode(*blas.handle(), cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH);
             }
@@ -315,9 +318,9 @@ impl GpuCortex {
         })
     }
 
-    /// Micro-batches per window.
-    pub fn micro_batches(&self) -> usize {
-        self.btot / self.bm
+    /// Underlying CUDA context (for allocating page-locked host staging buffers).
+    pub fn context(&self) -> &Arc<CudaContext> {
+        self.stream.context()
     }
 
     /// Forward + loss + backward of micro-batch `mb` (streams `mb*bm ..`); leaves the gradient

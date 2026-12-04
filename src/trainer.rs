@@ -6,13 +6,13 @@
 //! Every output is produced byte by byte from the learned tables; there are no canned
 //! answers, templates, or intent classifiers anywhere in this module.
 
-use crate::context_tables::{ContextTables, TableLog};
+use crate::context_tables::TableLog;
 use crate::datasets::{Reserva, SampleSource, collect_holdout_split};
-use crate::cortex::{Cortex, CortexState};
+use crate::cortex::{Cortex, CortexScratch, CortexState};
 use crate::memory::{BYTE_VOCAB, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -355,8 +355,6 @@ impl LogosTrainer {
                 r
             })
             .collect();
-        // Small stand-in the readers hold while the merge needs the real tables to itself.
-        let placeholder = Arc::new(ContextTables::new(1 << 16));
 
         println!("==========================================================================================");
         match exact_round {
@@ -484,18 +482,16 @@ impl LogosTrainer {
                 let mut logs: Vec<TableLog> = Vec::with_capacity(workers);
                 for r in readers.iter_mut() {
                     logs.push(r.memory.table_log.take().unwrap_or_default());
-                    r.memory.tables = Arc::clone(&placeholder);
+                    r.memory.tables = None;
                 }
                 let log_refs: Vec<&TableLog> = logs.iter().collect();
-                Arc::get_mut(&mut self.memory.tables)
-                    .expect("las tablas siguen compartidas al fusionar")
-                    .apply_logs(&log_refs);
+                self.memory.tables_mut().apply_logs(&log_refs);
                 let refs: Vec<&Memory> = readers.iter().map(|r| &r.memory).collect();
                 self.memory.merge_learning(&refs, processed.iter().sum::<u64>());
                 for (r, mut log) in readers.iter_mut().zip(logs) {
                     log.clear();
                     r.memory.table_log = Some(log);
-                    r.memory.tables = Arc::clone(&self.memory.tables);
+                    r.memory.tables = self.memory.tables.clone();
                 }
             }
             let base = &self.memory;
@@ -509,7 +505,7 @@ impl LogosTrainer {
             if session_bytes >= next_telemetry {
                 next_telemetry = session_bytes + self.config.telemetry_interval as u64;
                 let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-                let probe = readers[0].generate(None, 60, true);
+                let probe = readers[0].generate(60, true);
                 println!(
                     "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s | fusión {:.0}% del tiempo] BPB (entrenando): {:.3} | Acierto: {:>4.1}%",
                     session_bytes,
@@ -565,7 +561,7 @@ impl LogosTrainer {
     fn print_telemetry(&mut self, session_bytes: u64, elapsed: Duration, read_window: &[u8], write_window: &[u8]) {
         let bps = session_bytes as f64 / elapsed.as_secs_f64().max(1e-6);
         // Probe: let the model continue the bytes it is reading right now.
-        let probe = self.generate(None, 60, true);
+        let probe = self.generate(60, true);
         println!(
             "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s] BPB (entrenando): {:.3} | Acierto: {:>4.1}%",
             session_bytes,
@@ -628,19 +624,28 @@ impl LogosTrainer {
             report.push(r);
         }
 
-        // 1. Calibration pass: store potentials of every configuration, then fit temperatures.
+        // 1. Calibration pass: only run `sample_records` on the prefix of samples needed to reach
+        //    `CALIBRATION_BYTES_PER_SOURCE` per source, stopping early at the exact byte budget.
         let mut stored: Vec<Vec<([f32; BYTE_VOCAB], u8)>> = vec![Vec::new(); n_cfg];
         for samples in &calib {
-            let mut budget = CALIBRATION_BYTES_PER_SOURCE;
-            let recs: Vec<Vec<EvalRecord>> = samples.par_iter().map(|smp| self.sample_records(smp)).collect();
-            for r in recs.iter().flatten() {
-                if budget == 0 {
+            let mut needed: Vec<(&str, usize)> = Vec::new();
+            let mut rem = CALIBRATION_BYTES_PER_SOURCE;
+            for smp in samples {
+                if rem == 0 {
                     break;
                 }
+                let take = smp.len().min(rem);
+                needed.push((smp.as_str(), take));
+                rem -= take;
+            }
+            let recs: Vec<Vec<EvalRecord>> = needed
+                .par_iter()
+                .map(|&(smp, max_bytes)| self.sample_records_limit(smp, max_bytes))
+                .collect();
+            for r in recs.iter().flatten() {
                 for (k, p) in r.pots.iter().enumerate() {
                     stored[k].push((*p, r.target));
                 }
-                budget -= 1;
             }
         }
         let temps: Vec<f64> = stored.par_iter().map(|data| fit_temperature(data)).collect();
@@ -682,7 +687,6 @@ impl LogosTrainer {
                     for (h, &x) in hit_counts.iter_mut().zip(hits.iter()) {
                         *h += x as u64;
                     }
-                    acc.swarm_hits += (predicted == target) as u64;
                     acc.constant_hits += (constant_byte == target) as u64;
                     if in_answer {
                         acc.answer_bytes += 1;
@@ -762,7 +766,7 @@ impl LogosTrainer {
         println!("  (Δ positivo = lo que se quitó sí aportaba; Δ ≈ 0 = no aporta.)");
         let occ: Vec<String> = self
             .memory
-            .tables
+            .tables()
             .occupancy()
             .iter()
             .map(|(name, used, total, _, _)| {
@@ -845,7 +849,15 @@ impl LogosTrainer {
                         // Contrastive guidance applies only to the greedy guided row (factor == 0.0);
                         // the temperature sampling row stays unguided as its label states.
                         let mut uncond = if factor == 0.0 { guidance_side(&mem, self.cortex.as_ref(), o.alpha) } else { None };
-                        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit, plaus: o.plaus });
+                        let guide = uncond.as_mut().map(|(m, s)| Guide {
+                            alpha: o.alpha,
+                            mem: m,
+                            st: s,
+                            decay: GuideDecay::from_tail(o.tail),
+                            rerank: o.rerank,
+                            inhibit: o.inhibit,
+                            plaus: o.plaus,
+                        });
                         let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
                         (b, r)
                     })
@@ -909,15 +921,22 @@ impl LogosTrainer {
     /// [`Self::eval_configs`], the true byte, whether it belongs to an answer and which sparse
     /// tables had the context.
     fn sample_records(&self, sample: &str) -> Vec<EvalRecord> {
+        self.sample_records_limit(sample, sample.len())
+    }
+
+    /// Like [`Self::sample_records`], stopping after at most `max_bytes` bytes (used by
+    /// calibration so we never evaluate trailing bytes beyond `CALIBRATION_BYTES_PER_SOURCE`).
+    fn sample_records_limit(&self, sample: &str, max_bytes: usize) -> Vec<EvalRecord> {
         let mut mem = self.memory.clone();
         mem.learning_enabled = false;
         mem.table_log = None;
         mem.reset_stream_state();
         mem.read_byte(END_OF_SAMPLE);
-        let mut out = Vec::with_capacity(sample.len());
+        let limit = sample.len().min(max_bytes);
+        let mut out = Vec::with_capacity(limit);
         match &self.cortex {
             None => {
-                for target in sample.bytes() {
+                for target in sample.bytes().take(limit) {
                     let in_answer = mem.in_response_segment;
                     let scores = mem.component_scores(&mem.history);
                     let pots = ABLATIONS
@@ -937,9 +956,10 @@ impl LogosTrainer {
             Some(cx) => {
                 let dims = cx.dims();
                 let (mut st, mut st_drop) = (CortexState::new(dims), CortexState::new(dims));
+                let mut scratch = CortexScratch::new(dims);
                 let mut feat = vec![0.0f32; dims.f];
                 let mut logp = vec![0.0f32; dims.k * BYTE_VOCAB];
-                for target in sample.bytes() {
+                for target in sample.bytes().take(limit) {
                     let in_answer = mem.in_response_segment;
                     let scores = mem.component_scores(&mem.history);
                     let mix = Memory::mix_components(&scores, &mem.active_mix(&scores));
@@ -949,11 +969,11 @@ impl LogosTrainer {
                     }
                     let mix_short = Memory::mix_components(&scores, &w);
                     let (prev, flags) = crate::cortex::step_inputs(&scores, &mem, &mut feat, &mut logp);
-                    let (full, own) = cx.step_full(&mut st, prev, &feat, &logp, flags);
+                    let (full, own) = cx.step_full_with_scratch(&mut st, prev, &feat, &logp, flags, &mut scratch);
                     let mut dropped = scores.clone();
                     crate::cortex::drop_long_contexts(&mut dropped, in_answer);
                     crate::cortex::step_inputs(&dropped, &mem, &mut feat, &mut logp);
-                    let (full_drop, _) = cx.step_full(&mut st_drop, prev, &feat, &logp, flags);
+                    let (full_drop, _) = cx.step_full_with_scratch(&mut st_drop, prev, &feat, &logp, flags, &mut scratch);
                     out.push(EvalRecord { pots: vec![full, full_drop, own, mix, mix_short], target, in_answer, hits: scores.hits });
                     mem.read_byte(target);
                 }
@@ -1007,20 +1027,28 @@ impl LogosTrainer {
     }
 
     /// Generates up to `max_len` bytes from the current state (see [`generate_answer_rule`]).
-    pub fn generate(&mut self, _prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> String {
-        let (bytes, _) = self.generate_bytes(None, max_len, stop_at_end);
+    pub fn generate(&mut self, max_len: usize, stop_at_end: bool) -> String {
+        let (bytes, _) = self.generate_bytes(max_len, stop_at_end);
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Like [`Self::generate`], returning the raw bytes and why generation stopped.
-    pub fn generate_bytes(&mut self, _prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> (Vec<u8>, StopReason) {
+    pub fn generate_bytes(&mut self, max_len: usize, stop_at_end: bool) -> (Vec<u8>, StopReason) {
         if self.cortex.is_some() && self.cortex_state.is_none() {
             self.cortex_state = self.cortex.as_ref().map(|c| CortexState::new(c.dims()));
         }
         let cx = self.cortex.as_ref().zip(self.cortex_state.as_mut());
         let o = self.guide_opts;
         let mut uncond = guidance_side(&self.memory, self.cortex.as_ref(), o.alpha);
-        let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit, plaus: o.plaus });
+        let guide = uncond.as_mut().map(|(m, s)| Guide {
+            alpha: o.alpha,
+            mem: m,
+            st: s,
+            decay: GuideDecay::from_tail(o.tail),
+            rerank: o.rerank,
+            inhibit: o.inhibit,
+            plaus: o.plaus,
+        });
         let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed, EndRule::default(), guide);
         (b, r)
     }
@@ -1043,14 +1071,14 @@ impl LogosTrainer {
             }
         }
 
-        let response = self.generate(Some(&question), max_len, true);
+        let response = self.generate(max_len, true);
         Ok(response.trim().to_string())
     }
 
     /// Continues a raw text (story, code...) without the `P:`/`R:` conversational protocol.
     pub fn continue_text(&mut self, text: &str, max_len: usize) -> String {
         self.read_input(text);
-        self.generate(None, max_len, true)
+        self.generate(max_len, true)
     }
 
     /// Interactive REPL. When `run_rust` is true (`--ejecutar-rust`), compiles and runs fenced
@@ -1180,15 +1208,15 @@ pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut Co
     mem.learning_enabled = false;
     mem.reset_stream_state();
     mem.read_byte(END_OF_SAMPLE);
-    let (mut feat, mut logp) = match &cx {
-        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB]),
-        None => (Vec::new(), Vec::new()),
+    let (mut feat, mut logp, mut scratch) = match &cx {
+        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB], Some(CortexScratch::new(c.dims()))),
+        None => (Vec::new(), Vec::new(), None),
     };
     for b in input.bytes() {
-        if let Some((c, st)) = cx.as_mut() {
+        if let (Some((c, st)), Some(sc)) = (cx.as_mut(), scratch.as_mut()) {
             let scores = mem.component_scores(&mem.history);
             let (prev, flags) = crate::cortex::step_inputs(&scores, mem, &mut feat, &mut logp);
-            c.step(st, prev, &feat, &logp, flags);
+            c.step_with_scratch(st, prev, &feat, &logp, flags, sc);
         }
         mem.read_byte(b);
     }
@@ -1203,14 +1231,33 @@ pub(crate) fn read_input_into(mem: &mut Memory, mut cx: Option<(&Cortex, &mut Co
 /// far (deterministic, no `rand`). With `stop_at_end`, generation also ends when the model
 /// writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the marker is
 /// not part of the answer.
+/// How contrastive guidance weight decays inside a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuideDecay {
+    /// Long tail: 1, 0.6, 0.35, 0.2, then 0.1 until the word ends (default).
+    Tail,
+    /// Short decay: 1, 0.5, 0.25, then 0 (`--guia-corta`).
+    Short,
+    /// Constant weight 1.0 on every byte (`diagnosticar` full-byte mode).
+    Flat,
+    /// Only at the first byte of a word: 1.0 at pos 0, else 0.0 (`diagnosticar` word-start mode).
+    WordStartOnly,
+}
+
+impl GuideDecay {
+    pub(crate) fn from_tail(tail: bool) -> Self {
+        if tail { Self::Tail } else { Self::Short }
+    }
+}
+
 /// The unconditioned side of contrastive guidance: a copy of the stream that read the protocol
 /// without a question (`P:  R: `), and how strongly to steer away from it.
 pub(crate) struct Guide<'a> {
     pub(crate) alpha: f32,
     pub(crate) mem: &'a mut Memory,
     pub(crate) st: &'a mut CortexState,
-    /// Long tail of the in-word decay (1, 0.6, 0.35, 0.2, then 0.1 until the word ends).
-    pub(crate) tail: bool,
+    /// In-word decay schedule of the guidance weight.
+    pub(crate) decay: GuideDecay,
     /// Word reranking: at a word start, roll out the word for the best `rerank` first bytes and
     /// keep the one with the highest mean log-probability (0 or 1 = off).
     pub(crate) rerank: usize,
@@ -1240,25 +1287,51 @@ pub const GUIDE_PLAUSIBILITY: f32 = 0.05;
 /// contrastive decoding (Li et al. 2023): it is applied only to the bytes whose probability with
 /// the question is at least `plaus` times the best one. Bytes below the threshold are masked to
 /// `-inf` so they cannot beat plausible candidates or steal probability mass under softmax /
-/// sampling. When `a <= 0.0`, `lc` is returned untouched. `plaus <= 0.0` disables masking.
+/// sampling. `END_OF_SAMPLE` never receives contrastive boost (when plausible, it keeps
+/// `lc[END_OF_SAMPLE]` intact so word-boundary guidance does not force premature stops).
+/// When `a <= 0.0`, `lc` is returned untouched. `plaus <= 0.0` disables masking.
 pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, plaus: f32) -> [f32; BYTE_VOCAB] {
     if a <= 0.0 {
         return *lc;
     }
+    let end = END_OF_SAMPLE as usize;
     let mut pot = [f32::NEG_INFINITY; BYTE_VOCAB];
     if plaus <= 0.0 {
         for b in 0..BYTE_VOCAB {
-            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+            pot[b] = if b == end { lc[b] } else { (1.0 + a) * lc[b] - a * lu[b] };
         }
         return pot;
     }
     let thr = lc.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
     for b in 0..BYTE_VOCAB {
         if lc[b] >= thr {
-            pot[b] = (1.0 + a) * lc[b] - a * lu[b];
+            pot[b] = if b == end { lc[b] } else { (1.0 + a) * lc[b] - a * lu[b] };
         }
     }
     pot
+}
+
+/// Anti-loop penalty scale computed over the unmasked 256 logits of `raw_potentials`: half the
+/// gap between the maximum and mean finite logit. Computing this before `contrast()` masks
+/// implausible bytes to `-inf` keeps the anti-loop penalty at full strength when `plaus > 0`.
+#[inline]
+pub(crate) fn repeat_penalty_scale(raw_potentials: &[f32; BYTE_VOCAB]) -> f32 {
+    let mut max_r = f32::NEG_INFINITY;
+    let mut sum_r = 0.0f32;
+    let mut cnt_r = 0usize;
+    for &v in raw_potentials.iter() {
+        if v.is_finite() {
+            max_r = max_r.max(v);
+            sum_r += v;
+            cnt_r += 1;
+        }
+    }
+    if cnt_r > 1 {
+        let mean_r = sum_r / cnt_r as f32;
+        0.5 * (max_r - mean_r).max(1e-3)
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -1277,17 +1350,18 @@ fn guided_potentials(
     gst: &mut CortexState,
     gh: &[u8; HISTORY_LEN],
     alpha: f32,
-    tail: bool,
+    decay: GuideDecay,
     plaus: f32,
     feat: &mut [f32],
     logp: &mut [f32],
+    scratch: &mut CortexScratch,
 ) -> [f32; BYTE_VOCAB] {
-    let lc = cortex_potentials(c, mem, st, h, feat, logp);
+    let lc = cortex_potentials(c, mem, st, h, feat, logp, scratch);
     if alpha <= 0.0 {
         return lc;
     }
-    let lu = cortex_potentials(c, gmem, gst, gh, feat, logp);
-    contrast(&lc, &lu, alpha * word_decay(h, tail), plaus)
+    let lu = cortex_potentials(c, gmem, gst, gh, feat, logp, scratch);
+    contrast(&lc, &lu, alpha * word_decay(h, decay), plaus)
 }
 
 /// Greedy rollout of the word that starts with `first` (until the next non-word byte, at most
@@ -1305,6 +1379,7 @@ fn rollout_word(
     first_lp: f32,
     feat: &mut [f32],
     logp: &mut [f32],
+    scratch: &mut CortexScratch,
 ) -> (Vec<u8>, f32) {
     let snap = (mem.conv_history, mem.brace_depth, mem.paren_depth, mem.bracket_depth);
     let gsnap = (g.mem.conv_history, g.mem.brace_depth, g.mem.paren_depth, g.mem.bracket_depth);
@@ -1322,7 +1397,7 @@ fn rollout_word(
         h[HISTORY_LEN - 1] = b;
         gh.copy_within(1..HISTORY_LEN, 0);
         gh[HISTORY_LEN - 1] = b;
-        let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.tail, g.plaus, feat, logp);
+        let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.decay, g.plaus, feat, logp, scratch);
         let m = pot.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
         let z: f32 = pot.iter().filter(|v| v.is_finite()).map(|&v| (v - m).exp()).sum();
         let mut next = b' ';
@@ -1358,26 +1433,34 @@ fn rollout_word(
     (word, lp_sum / n as f32)
 }
 
-/// Guidance weight by position in the current word: 1, 1/2, 1/4 for its first three bytes
-/// (0 = the next byte starts a word), then 0.
-fn word_decay(history: &[u8; HISTORY_LEN], tail: bool) -> f32 {
+/// Guidance weight by position in the current word according to `decay`.
+fn word_decay(history: &[u8; HISTORY_LEN], decay: GuideDecay) -> f32 {
     let pos = history.iter().rev().take_while(|&&b| is_word_byte(b)).count();
-    if tail {
-        [1.0, 0.6, 0.35, 0.2].get(pos).copied().unwrap_or(0.1)
-    } else {
-        [1.0, 0.5, 0.25].get(pos).copied().unwrap_or(0.0)
+    match decay {
+        GuideDecay::Tail => [1.0, 0.6, 0.35, 0.2].get(pos).copied().unwrap_or(0.1),
+        GuideDecay::Short => [1.0, 0.5, 0.25].get(pos).copied().unwrap_or(0.0),
+        GuideDecay::Flat => 1.0,
+        GuideDecay::WordStartOnly => if pos == 0 { 1.0 } else { 0.0 },
     }
 }
 
 /// The cortex logits for the next byte after `history` while generating (`mem` holds the
-/// conversation state, `st` the recurrent state).
-pub(crate) fn cortex_potentials(c: &Cortex, mem: &Memory, st: &mut CortexState, history: &[u8; HISTORY_LEN], feat: &mut [f32], logp: &mut [f32]) -> [f32; BYTE_VOCAB] {
+/// conversation state, `st` the recurrent state, `scratch` reusable forward buffers).
+pub(crate) fn cortex_potentials(
+    c: &Cortex,
+    mem: &Memory,
+    st: &mut CortexState,
+    history: &[u8; HISTORY_LEN],
+    feat: &mut [f32],
+    logp: &mut [f32],
+    scratch: &mut CortexScratch,
+) -> [f32; BYTE_VOCAB] {
     let scores = mem.component_scores(history);
     crate::cortex::table_features(&scores, mem, feat);
     crate::cortex::table_logp(&scores, logp);
     let prev = history[HISTORY_LEN - 1];
     let flags = crate::cortex::step_flags_for(mem, prev);
-    c.step(st, prev, feat, logp, flags)
+    c.step_with_scratch(st, prev, feat, logp, flags, scratch)
 }
 
 /// When the end byte may be chosen while generating (diagnostics; the default allows it always).
@@ -1409,14 +1492,14 @@ pub(crate) fn generate_answer_rule(
         paren_depth: mem.paren_depth,
         bracket_depth: mem.bracket_depth,
     };
-    let (mut feat, mut logp) = match &cx {
-        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB]),
-        None => (Vec::new(), Vec::new()),
+    let (mut feat, mut logp, mut scratch) = match &cx {
+        Some((c, _)) => (vec![0.0f32; c.dims().f], vec![0.0f32; c.dims().k * BYTE_VOCAB], Some(CortexScratch::new(c.dims()))),
+        None => (Vec::new(), Vec::new(), None),
     };
     let mut out_bytes: Vec<u8> = Vec::with_capacity(max_len);
     let mut reason = StopReason::Length;
     let mut probe_history = mem.history;
-    let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
+    let mut recent_dodecagrams: HashMap<(usize, u8), u32> = HashMap::with_capacity(max_len);
     let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
     let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
     // Content words already written in this answer (inhibition of return) and the current one.
@@ -1424,31 +1507,26 @@ pub(crate) fn generate_answer_rule(
     let mut cur_word: Vec<u8> = Vec::new();
 
     for step in 0..max_len {
-        let raw_potentials = match cx.as_mut() {
-            Some((c, st)) => cortex_potentials(c, mem, st, &probe_history, &mut feat, &mut logp),
-            None => mem.predict(&probe_history),
+        let raw_potentials = match (cx.as_mut(), scratch.as_mut()) {
+            (Some((c, st)), Some(sc)) => cortex_potentials(c, mem, st, &probe_history, &mut feat, &mut logp, sc),
+            _ => mem.predict(&probe_history),
         };
-        // Contrastive guidance on the question: (1+a) logits(with) - a logits(without), with a
-        // = alpha on the first byte of a word, alpha/2 on the second, alpha/4 on the third and
-        // 0 afterwards, so the guidance picks the stem and the model spells the ending.
-        let potentials = match (guide.as_mut(), cx.as_ref()) {
-            (Some(g), Some((c, _))) if g.alpha > 0.0 && mem.in_response_segment => {
-                let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp);
-                contrast(&raw_potentials, &lu, g.alpha * word_decay(&probe_history, g.tail), g.plaus)
+        // Contrastive guidance on the question: (1+a) logits(with) - a logits(without), decayed
+        // inside each word according to `g.decay`.
+        let potentials = match (guide.as_mut(), cx.as_ref(), scratch.as_mut()) {
+            (Some(g), Some((c, _)), Some(sc)) if g.alpha > 0.0 && mem.in_response_segment => {
+                let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp, sc);
+                contrast(&raw_potentials, &lu, g.alpha * word_decay(&probe_history, g.decay), g.plaus)
             }
             _ => raw_potentials,
         };
         let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
-        // Finite-only softmax stats: implausible bytes masked to -inf contribute 0 probability
-        // and never distort z, p_end or mean_p.
+        // Finite-only softmax stats for `p_end`: implausible bytes masked to -inf contribute 0
+        // probability and never distort z or p_end.
         let mut max_p = f32::NEG_INFINITY;
-        let mut sum_p = 0.0f32;
-        let mut cnt_p = 0usize;
         for &v in potentials.iter() {
             if v.is_finite() {
                 max_p = max_p.max(v);
-                sum_p += v;
-                cnt_p += 1;
             }
         }
         {
@@ -1462,12 +1540,10 @@ pub(crate) fn generate_answer_rule(
         }
         let end_allowed = out_bytes.len() >= rule.min_len && p_end >= rule.min_prob;
 
-        // Anti-loop penalty, relative to the scale of the finite potentials: half the gap
-        // between the best and the mean finite candidate, once per earlier time this byte
-        // followed the same 12-byte context. Masked (-inf) bytes are skipped so they can never
-        // beat a valid plausible candidate even after penalties.
-        let mean_p = if cnt_p > 0 { sum_p / cnt_p as f32 } else { 0.0 };
-        let repeat_penalty = if cnt_p > 1 { 0.5 * (max_p - mean_p).max(1e-3) } else { 0.0 };
+        // Anti-loop penalty, scaled from the unmasked 256 logits of `raw_potentials` so that
+        // plausibility masking does not shrink the penalty scale. Masked (-inf) bytes are still
+        // skipped below so they can never beat a valid plausible candidate even after penalties.
+        let repeat_penalty = repeat_penalty_scale(&raw_potentials);
 
         let mut best_b = b' ';
         let mut best_score = f32::NEG_INFINITY;
@@ -1483,10 +1559,7 @@ pub(crate) fn generate_answer_rule(
             }
             let mut wave = base_p;
             if cand != b' ' && cand != b'\n' {
-                let repeats = recent_dodecagrams
-                    .iter()
-                    .filter(|&&(past_bucket, past_b)| past_bucket == dodeca_bucket && past_b == cand)
-                    .count();
+                let repeats = recent_dodecagrams.get(&(dodeca_bucket, cand)).copied().unwrap_or(0);
                 wave -= repeat_penalty * repeats as f32;
             }
             waves[b] = wave;
@@ -1525,7 +1598,7 @@ pub(crate) fn generate_answer_rule(
         // Word reranking at a word start (greedy only): roll out the word of the best first
         // bytes when they are close (or always, with inhibition of return) and keep the best.
         let at_word_start = !is_word_byte(probe_history[HISTORY_LEN - 1]);
-        if let (Some((c, st)), Some(g)) = (cx.as_mut(), guide.as_mut()) {
+        if let (Some((c, st)), Some(g), Some(sc)) = (cx.as_mut(), guide.as_mut(), scratch.as_mut()) {
             if temperature <= 0.0 && g.rerank >= 2 && mem.in_response_segment && at_word_start && is_word_byte(chosen) {
                 let m = best_score;
                 let z: f32 = waves.iter().filter(|v| v.is_finite()).map(|&v| (v - m).exp()).sum();
@@ -1540,7 +1613,7 @@ pub(crate) fn generate_answer_rule(
                     let mut best_c = (chosen, f32::NEG_INFINITY);
                     for &(b, w) in &cands {
                         let lp = w - m - z.ln();
-                        let (word, mean_lp) = rollout_word(c, mem, st, &probe_history, g, &guide_history, b, lp, &mut feat, &mut logp);
+                        let (word, mean_lp) = rollout_word(c, mem, st, &probe_history, g, &guide_history, b, lp, &mut feat, &mut logp, sc);
                         let mut score = mean_lp;
                         if word.len() >= 4 && written.contains(&word) {
                             score -= g.inhibit;
@@ -1576,7 +1649,7 @@ pub(crate) fn generate_answer_rule(
         }
         out_bytes.push(chosen);
         stream_hash = (stream_hash ^ chosen as u64).wrapping_mul(0x0000_0100_0000_01B3);
-        recent_dodecagrams.push((dodeca_bucket, chosen));
+        *recent_dodecagrams.entry((dodeca_bucket, chosen)).or_insert(0) += 1;
 
         if stop_at_end && ends_with_protocol_marker(&out_bytes) {
             out_bytes.truncate(out_bytes.len() - 4);
@@ -1626,7 +1699,6 @@ struct EvalAcc {
     end_hits: u64,
     end_prob: f64,
     bytes: u64,
-    swarm_hits: u64,
     constant_hits: u64,
     answer_bytes: u64,
     nll: Vec<f64>,
@@ -1643,7 +1715,6 @@ impl EvalAcc {
             end_hits: 0,
             end_prob: 0.0,
             bytes: 0,
-            swarm_hits: 0,
             constant_hits: 0,
             answer_bytes: 0,
             nll: vec![0.0; n],
@@ -1667,7 +1738,6 @@ impl EvalAcc {
         self.end_hits += o.end_hits;
         self.end_prob += o.end_prob;
         self.bytes += o.bytes;
-        self.swarm_hits += o.swarm_hits;
         self.constant_hits += o.constant_hits;
         self.answer_bytes += o.answer_bytes;
         self.gzip_bits += o.gzip_bits;
@@ -1988,5 +2058,106 @@ mod tests {
         penalized[b'e' as usize] -= 1000.0;
         let winner = argmax(&penalized);
         assert!(winner == b'a' || winner == b'e');
+    }
+
+    #[test]
+    fn contrast_does_not_boost_end_of_sample_and_repeat_penalty_stays_stable() {
+        let end = END_OF_SAMPLE as usize;
+        let mut lc = [-10.0f32; BYTE_VOCAB];
+        let mut lu = [-2.0f32; BYTE_VOCAB];
+        lc[b'a' as usize] = 0.0;
+        lc[b'x' as usize] = -1.0; // plausible (>= -2.996)
+        lc[end] = -1.0;          // plausible (>= -2.996)
+        lu[b'a' as usize] = -0.5;
+        lu[b'x' as usize] = -4.0;
+        // Extreme unconditional dip on END_OF_SAMPLE that previously caused premature stopping.
+        lu[end] = -40.0;
+
+        for plaus in [0.0, GUIDE_PLAUSIBILITY] {
+            let pot = contrast(&lc, &lu, 2.0, plaus);
+            assert_eq!(
+                pot[end].to_bits(),
+                lc[end].to_bits(),
+                "END_OF_SAMPLE must keep lc[0x03] without contrastive boost (plaus={plaus})"
+            );
+            let expected_x = 3.0 * lc[b'x' as usize] - 2.0 * lu[b'x' as usize];
+            assert!((pot[b'x' as usize] - expected_x).abs() < 1e-6);
+        }
+
+        // When END_OF_SAMPLE is implausible under plaus > 0, it stays masked to -inf.
+        let mut lc_low_end = lc;
+        lc_low_end[end] = -5.0; // exp(-5) ~= 0.0067 < 0.05
+        let pot_low = contrast(&lc_low_end, &lu, 2.0, GUIDE_PLAUSIBILITY);
+        assert_eq!(pot_low[end], f32::NEG_INFINITY);
+
+        // `repeat_penalty_scale` computed on raw 256 logits stays at full scale even when
+        // `contrast()` with `plaus = 0.05` masks 253 of 256 bytes to -inf.
+        let raw_scale = repeat_penalty_scale(&lc);
+        let masked = contrast(&lc, &lu, 2.0, GUIDE_PLAUSIBILITY);
+        let masked_only_scale = repeat_penalty_scale(&masked);
+        assert!(raw_scale > 4.5, "expected full scale (~4.9), got {raw_scale}");
+        assert!(
+            raw_scale > masked_only_scale,
+            "raw scale ({raw_scale}) should stay larger than masked-only scale ({masked_only_scale})"
+        );
+    }
+
+    #[test]
+    fn dodecagram_hashmap_matches_linear_scan_exact_parity() {
+        // Verify O(1) HashMap counting matches the legacy O(L^2) Vec linear scan on every step
+        // and every candidate byte, including repeated 12-byte contexts, spaces, and newlines.
+        let mut hist = *b"abababababab";
+        let mut map: HashMap<(usize, u8), u32> = HashMap::new();
+        let mut vec_ref: Vec<(usize, u8)> = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+
+        for step in 0..240usize {
+            let bucket = crate::context_tables::context_key(&hist, 0x0C00_0000_0000_000C) as usize;
+            let mut raw = [-8.0f32; BYTE_VOCAB];
+            for b in b'a'..=b'f' {
+                state = splitmix64(state ^ (step as u64) ^ (b as u64));
+                raw[b as usize] = -((state % 500) as f32) / 100.0;
+            }
+            raw[b' ' as usize] = -2.0;
+            raw[b'\n' as usize] = -3.0;
+            let penalty = repeat_penalty_scale(&raw);
+
+            let mut best_map = (b' ', f32::NEG_INFINITY);
+            let mut best_vec = (b' ', f32::NEG_INFINITY);
+            for (b, &base_p) in raw.iter().enumerate() {
+                let cand = b as u8;
+                if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+                    continue;
+                }
+                let mut w_map = base_p;
+                let mut w_vec = base_p;
+                if cand != b' ' && cand != b'\n' {
+                    let r_map = map.get(&(bucket, cand)).copied().unwrap_or(0);
+                    let r_vec = vec_ref.iter().filter(|&&(pb, pc)| pb == bucket && pc == cand).count() as u32;
+                    assert_eq!(r_map, r_vec, "step {step} byte {cand}: count mismatch");
+                    w_map -= penalty * r_map as f32;
+                    w_vec -= penalty * r_vec as f32;
+                }
+                assert_eq!(w_map.to_bits(), w_vec.to_bits(), "step {step} byte {cand}: wave mismatch");
+                if w_map > best_map.1 {
+                    best_map = (cand, w_map);
+                }
+                if w_vec > best_vec.1 {
+                    best_vec = (cand, w_vec);
+                }
+            }
+            assert_eq!(best_map.0, best_vec.0, "step {step}: chosen byte mismatch");
+            let chosen = best_map.0;
+            *map.entry((bucket, chosen)).or_insert(0) += 1;
+            vec_ref.push((bucket, chosen));
+            // Periodically reset context to guarantee frequent collisions on the same dodecagram.
+            if step % 16 == 15 {
+                hist = *b"abababababab";
+            } else {
+                hist.copy_within(1..HISTORY_LEN, 0);
+                hist[HISTORY_LEN - 1] = chosen;
+            }
+        }
+        assert!(map.values().any(|&c| c > 1), "test must exercise repeated dodecagrams");
     }
 }

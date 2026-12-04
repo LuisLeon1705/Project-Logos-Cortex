@@ -17,6 +17,7 @@ use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Una de cada `HOLDOUT_EVERY` muestras queda reservada para evaluación.
 pub const HOLDOUT_EVERY: u64 = 50;
@@ -555,8 +556,9 @@ pub struct SampleSource {
     pub epochs: u64,
     /// Vueltas máximas para entrenar (0 = sin límite).
     pub max_epochs: u64,
-    /// Bytes de texto de una vuelta completa (exacto en JSON; tamaño del archivo en streaming).
-    pass_bytes: u64,
+    /// Bytes de texto de una vuelta completa (exacto en JSON; tamaño del archivo en streaming;
+    /// calculado bajo demanda en `InstruccionesJsonl` para no leer ~1.2 GB al abrir).
+    pass_bytes: OnceLock<u64>,
     /// Bytes de entrenamiento entregados en esta sesión.
     pub session_bytes: u64,
     /// Límite de bytes de entrenamiento por sesión (`max_mb` de `datasets.json`).
@@ -576,22 +578,19 @@ impl SampleSource {
             }
             _ => SourceKind::Stream(None),
         };
-        let pass_bytes = match &kind {
-            SourceKind::Memory(v) => v.iter().map(|x| x.len() as u64).sum(),
-            // JSONL of instructions: the file carries keys and metadata the samples do not
-            // (Magicoder: `seed`, `openai_fingerprint`...), so its size overstates the bytes it
-            // gives, and the dataset would run out before its share of the session. Count them.
-            SourceKind::Stream(_) if formato == Formato::InstruccionesJsonl => {
-                let f = File::open(path).with_context(|| format!("No se pudo abrir {:?}", path))?;
-                let mut reader = BufReader::with_capacity(1 << 20, f);
-                let mut total = 0u64;
-                while let Some(s) = read_stream_sample(&mut reader, formato)? {
-                    total += s.len() as u64;
-                }
-                total
+        let pass_bytes = OnceLock::new();
+        match &kind {
+            SourceKind::Memory(v) => {
+                let _ = pass_bytes.set(v.iter().map(|x| x.len() as u64).sum());
             }
-            SourceKind::Stream(_) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-        };
+            // JSONL of instructions carries metadata keys the samples drop: defer the full
+            // byte count until `remaining_training_bytes()` is actually queried so `evaluar`,
+            // `diagnosticar`, `medir`, and `estado` start without reading ~1.2 GB of JSONL.
+            SourceKind::Stream(_) if formato == Formato::InstruccionesJsonl => {}
+            SourceKind::Stream(_) => {
+                let _ = pass_bytes.set(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+            }
+        }
         Ok(Self {
             name: name.to_string(),
             path: path.to_path_buf(),
@@ -604,6 +603,23 @@ impl SampleSource {
             pass_bytes,
             session_bytes: 0,
             max_train_bytes: None,
+        })
+    }
+
+    /// Bytes de texto de una vuelta completa (calculado perezosamente en `InstruccionesJsonl`).
+    fn pass_bytes(&self) -> u64 {
+        *self.pass_bytes.get_or_init(|| {
+            if self.formato == Formato::InstruccionesJsonl {
+                if let Ok(f) = File::open(&self.path) {
+                    let mut reader = BufReader::with_capacity(1 << 20, f);
+                    let mut total = 0u64;
+                    while let Ok(Some(s)) = read_stream_sample(&mut reader, self.formato) {
+                        total += s.len() as u64;
+                    }
+                    return total;
+                }
+            }
+            std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
         })
     }
 
@@ -647,7 +663,7 @@ impl SampleSource {
         };
         let passes_left = (self.max_epochs as f64 - self.epochs as f64 - done_in_pass).max(0.0);
         let train_share = 1.0 - 1.0 / HOLDOUT_EVERY as f64;
-        let by_passes = (passes_left * self.pass_bytes as f64 * train_share) as u64;
+        let by_passes = (passes_left * self.pass_bytes() as f64 * train_share) as u64;
         Some(cap_left.map_or(by_passes, |c| c.min(by_passes)))
     }
 
@@ -861,5 +877,26 @@ mod tests {
                 "P: Hi R: Hey\u{3}",
             ]
         );
+    }
+
+    #[test]
+    fn instrucciones_jsonl_pass_bytes_is_lazy() -> Result<()> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("logos_cortex_lazy_jsonl_test.jsonl");
+        {
+            let mut f = File::create(&path)?;
+            writeln!(f, r#"{{"instruction":"Hola","output":"Mundo","extra":"{}"}}"#, "x".repeat(200))?;
+            writeln!(f, r#"{{"instruction":"Dos","output":"Tres","extra":"{}"}}"#, "y".repeat(200))?;
+        }
+        let mut src = SampleSource::open("lazy-test", &path, Formato::InstruccionesJsonl)?;
+        // Must NOT have scanned the file at open time.
+        assert!(src.pass_bytes.get().is_none(), "InstruccionesJsonl scanned file eagerly in open()");
+        src.max_epochs = 1;
+        let rem = src.remaining_training_bytes().expect("budget with max_epochs=1");
+        let _ = fs::remove_file(&path);
+        // Exact sample lengths: "P: Hola R: Mundo\u{3}" (17) + "P: Dos R: Tres\u{3}" (15) = 32 bytes.
+        assert_eq!(src.pass_bytes.get().copied(), Some(32));
+        assert!(rem > 0 && rem <= 32);
+        Ok(())
     }
 }

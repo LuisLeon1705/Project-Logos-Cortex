@@ -63,7 +63,6 @@ pub const COMPONENT_NAMES: [&str; NUM_COMPONENTS] = [
 ];
 
 /// Index of each component in [`ComponentScores::c`].
-pub const C_O1: usize = 0;
 pub const C_BRIDGE: usize = 7;
 pub const C_SYNTAX: usize = 8;
 pub const C_HABIT: usize = 9;
@@ -154,8 +153,9 @@ const RAW_PROMPT_SEED: u64 = 0xCBF2_9CE4_8422_2325;
 #[derive(Clone)]
 pub struct Memory {
     /// Context tables (1..48 bytes, word tables and the per-word bridge). Shared with the
-    /// parallel readers during a round; see [`ContextTables`].
-    pub tables: Arc<ContextTables>,
+    /// parallel readers during a round (`None` while detached during merges or before loading a
+    /// checkpoint, avoiding dummy allocations); see [`ContextTables`].
+    pub tables: Option<Arc<ContextTables>>,
     /// While `Some`, learning writes table changes here instead of into `tables` (parallel
     /// readers; the log is applied after the round).
     pub table_log: Option<TableLog>,
@@ -201,6 +201,9 @@ pub struct Memory {
     pub prompt_has_content: bool,
     /// The prompt word with the highest learned rarity (0 = none), for the `wq` word table.
     pub prompt_top_word: u64,
+    /// Cached normalized IDF weights of `prompt_words`, computed once when ` R: ` closes the
+    /// prompt (zero heap allocations per answer byte in [`Self::component_scores`]).
+    pub prompt_word_weights_cache: Vec<(u64, f32)>,
     /// Structural code balance counters (`{}` braces, `()` parens, `[]` brackets).
     pub brace_depth: i32,
     pub paren_depth: i32,
@@ -217,15 +220,25 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Memory with full-size tables (8.2 GiB).
+    /// Memory with full-size tables (11.2 GiB).
     pub fn new() -> Self {
         Self::with_table_divisor(1)
     }
 
+    /// Empty shell without allocated context tables (`tables: None`), used before loading a
+    /// checkpoint from disk so we never allocate 11.2 GiB just to discard it immediately.
+    pub fn empty_shell() -> Self {
+        Self::from_tables(None)
+    }
+
     /// Memory whose sparse tables are 1/`divisor` of the real size (tests).
     pub fn with_table_divisor(divisor: usize) -> Self {
+        Self::from_tables(Some(Arc::new(ContextTables::new(divisor))))
+    }
+
+    fn from_tables(tables: Option<Arc<ContextTables>>) -> Self {
         Self {
-            tables: Arc::new(ContextTables::new(divisor)),
+            tables,
             table_log: None,
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
             word_df_log: None,
@@ -248,6 +261,7 @@ impl Memory {
             prompt_raw_hash_before_sep: RAW_PROMPT_SEED,
             prompt_has_content: false,
             prompt_top_word: 0,
+            prompt_word_weights_cache: Vec::with_capacity(MAX_PROMPT_WORDS),
             brace_depth: 0,
             paren_depth: 0,
             bracket_depth: 0,
@@ -257,6 +271,25 @@ impl Memory {
             prev2_byte: b' ',
             answer_offset: 0,
         }
+    }
+
+    /// Shared reference to the loaded context tables.
+    #[inline]
+    pub fn tables(&self) -> &ContextTables {
+        self.tables
+            .as_deref()
+            .expect("las tablas de contexto no están cargadas")
+    }
+
+    /// Exclusive mutable reference to the context tables (requires no shared readers).
+    #[inline]
+    pub fn tables_mut(&mut self) -> &mut ContextTables {
+        Arc::get_mut(
+            self.tables
+                .as_mut()
+                .expect("las tablas de contexto no están cargadas"),
+        )
+        .expect("las tablas están compartidas con otro lector: activa un TableLog")
     }
 
     /// Keys of the seven context tables for the context that ends at the last byte of
@@ -304,9 +337,7 @@ impl Memory {
     fn learn(&mut self, t: usize, key: u64, byte: u8, amount: f32) {
         match &mut self.table_log {
             Some(log) => log.entries[t].push((key, byte, amount)),
-            None => Arc::get_mut(&mut self.tables)
-                .expect("las tablas están compartidas con otro lector: activa un TableLog")
-                .update(t, key, byte, amount),
+            None => self.tables_mut().update(t, key, byte, amount),
         }
     }
 
@@ -369,9 +400,45 @@ impl Memory {
         self.prompt_raw_hash = (self.prompt_raw_hash ^ ch as u64).wrapping_mul(0x1000_0000_01B3);
     }
 
+    /// Recomputes `prompt_word_weights_cache` (reusing its allocation) and `prompt_top_word`
+    /// from the current `prompt_words`, `word_df`, and `conversational_samples_seen`.
+    fn refresh_prompt_word_weights(&mut self) {
+        self.prompt_word_weights_cache.clear();
+        let n = self.conversational_samples_seen;
+        let mut raw = [(0u64, 0.0f64); MAX_PROMPT_WORDS];
+        let mut len = 0usize;
+        let mut total = 0.0f64;
+        for &w in &self.prompt_words {
+            let df = self.word_df[Self::word_df_bucket(w)] as f64;
+            if df < 1.0 {
+                continue;
+            }
+            let idf = ((n + 1.0) / (df + 0.5)).ln().max(0.05);
+            if len < MAX_PROMPT_WORDS {
+                raw[len] = (w, idf);
+                len += 1;
+                total += idf;
+            }
+        }
+        let mut best_w = 0u64;
+        let mut best_x = 0.0f64;
+        if total > 0.0 {
+            for &(w, idf) in &raw[..len] {
+                let norm = idf / total;
+                self.prompt_word_weights_cache.push((w, norm as f32));
+                if norm > best_x {
+                    best_x = norm;
+                    best_w = w;
+                }
+            }
+        }
+        self.prompt_top_word = best_w;
+    }
+
     /// Called when ` R: ` closes the prompt: restores `prompt_raw_hash` to before the separator's
-    /// `'R'`, applies the function-word-only fallback and, while learning, counts each prompt word
-    /// once in the document-frequency table.
+    /// `'R'`, applies the function-word-only fallback, counts each prompt word once in the
+    /// document-frequency table while learning, and caches the normalized IDF weights once for
+    /// the entire answer.
     fn close_prompt_segment(&mut self) {
         self.word_len = 0;
         self.prompt_raw_hash = self.prompt_raw_hash_before_sep;
@@ -391,11 +458,7 @@ impl Memory {
             }
             self.conversational_samples_seen += 1.0;
         }
-        self.prompt_top_word = self
-            .prompt_word_weights()
-            .iter()
-            .fold((0u64, 0.0f64), |best, &(w, x)| if x > best.1 { (w, x) } else { best })
-            .0;
+        self.refresh_prompt_word_weights();
     }
 
     /// Keys of the two word tables for the context that ends at the last byte of `conv`:
@@ -454,6 +517,7 @@ impl Memory {
             self.in_prompt_segment = false;
             self.in_response_segment = false;
             self.prompt_has_content = false;
+            self.prompt_word_weights_cache.clear();
             self.word_len = 0;
             return;
         }
@@ -467,6 +531,7 @@ impl Memory {
             self.prompt_has_content = false;
             self.word_len = 0;
             self.prompt_words.clear();
+            self.prompt_word_weights_cache.clear();
             self.prompt_raw_hash = RAW_PROMPT_SEED;
             self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
             self.prompt_top_word = 0;
@@ -537,6 +602,7 @@ impl Memory {
         self.prev_in_response = false;
         self.word_len = 0;
         self.prompt_words.clear();
+        self.prompt_word_weights_cache.clear();
         self.prompt_raw_hash = RAW_PROMPT_SEED;
         self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
         self.prompt_has_content = false;
@@ -598,14 +664,35 @@ impl Memory {
         let mut c = [[0.0f32; BYTE_VOCAB]; NUM_COMPONENTS];
         let prev1 = history[HISTORY_LEN - 1];
 
-        // Context tables: start loading every sparse set, then read them.
+        // Context tables, word model, and bridge: prefetch every sparse cache line up front
+        // so DRAM latency overlaps with dense 1B/2B log-probability work.
         let keys = Self::context_keys(history, &self.conv_history);
-        let t = &*self.tables;
+        let t = self.tables();
         t.o4.prefetch(keys[2]);
         t.o7.prefetch(keys[3]);
         t.o12.prefetch(keys[4]);
         t.o24.prefetch(keys[5]);
         t.o48.prefetch(keys[6]);
+        let topic = if self.in_response_segment { self.prompt_top_word } else { 0 };
+        let (kw2, kwq) = Self::word_keys(&self.conv_history, topic);
+        t.w2.prefetch(kw2);
+        if topic != 0 {
+            t.wq.prefetch(kwq);
+        }
+        let weights: &[(u64, f32)] = if self.in_response_segment {
+            &self.prompt_word_weights_cache
+        } else {
+            &[]
+        };
+        let mut bkeys = [0u64; MAX_PROMPT_WORDS];
+        if !weights.is_empty() {
+            let ctx = Self::bridge_context_hash(history);
+            for (slot, &(w, _)) in bkeys.iter_mut().zip(weights.iter()) {
+                let bk = Self::bridge_key(w, ctx);
+                *slot = bk;
+                t.bridge.prefetch(bk);
+            }
+        }
         t.o1.log_probs(keys[0] as usize, &mut c[0]);
         t.o2.log_probs(keys[1] as usize, &mut c[1]);
         let conf5 = [
@@ -624,21 +711,15 @@ impl Memory {
 
         // Per-word bridge: each prompt word that has been seen with the current answer
         // context (last BRIDGE_CONTEXT_BYTES bytes) predicts the next byte; the predictions
-        // are averaged with the words' learned rarity as weight. Words whose (word, context)
+        // are averaged with the cached learned rarity as weight. Words whose (word, context)
         // key is not in the table add nothing; if no word has it, the bridge is uniform.
-        let weights = if self.in_response_segment {
-            self.prompt_word_weights()
-        } else {
-            Vec::new()
-        };
         let mut bridge_hit = false;
         if !weights.is_empty() {
-            let ctx = Self::bridge_context_hash(history);
             let mut mix = [0.0f32; BYTE_VOCAB];
             let mut weight_hit = 0.0f32;
-            for (w, weight) in weights {
-                if t.bridge.add_probs(Self::bridge_key(w, ctx), weight as f32, &mut mix) {
-                    weight_hit += weight as f32;
+            for (&bk, &(_, weight)) in bkeys.iter().zip(weights.iter()) {
+                if t.bridge.add_probs(bk, weight, &mut mix) {
+                    weight_hit += weight;
                 }
             }
             if weight_hit > 0.0 {
@@ -654,8 +735,6 @@ impl Memory {
         }
 
         // Word model: two previous words, and previous word + the question's rarest word.
-        let topic = if self.in_response_segment { self.prompt_top_word } else { 0 };
-        let (kw2, kwq) = Self::word_keys(&self.conv_history, topic);
         conf[6] = t.w2.log_probs(kw2, &mut c[C_W2]);
         if topic != 0 {
             conf[7] = t.wq.log_probs(kwq, &mut c[C_WQ]);
@@ -799,8 +878,9 @@ impl Memory {
             w.write_all(&self.history)?;
             w.write_all(&self.conv_history)?;
             write_f32_slice(&mut w, &self.empirical_byte_dist)?;
-            self.tables.write_to(&mut w)?;
-            self.tables.write_word_tables(&mut w)?;
+            let t = self.tables();
+            t.write_to(&mut w)?;
+            t.write_word_tables(&mut w)?;
             write_f32_slice(&mut w, &self.word_df)?;
             w.write_all(&self.conversational_samples_seen.to_le_bytes())?;
             w.write_all(&[self.mixer_mode.to_byte()])?;
@@ -847,18 +927,17 @@ impl Memory {
         }
         let mut u64_buf = [0u8; 8];
         r.read_exact(&mut u64_buf)?;
+        // Free any previously held tables BEFORE allocating from checkpoint geometry to avoid
+        // doubling peak RAM when loading brains with a different table budget.
+        self.tables = None;
+        self.prompt_word_weights_cache.clear();
         self.total_steps_trained = u64::from_le_bytes(u64_buf);
         r.read_exact(&mut self.history)?;
         self.prev2_byte = self.history[HISTORY_LEN - 2];
         self.prev_byte = self.history[HISTORY_LEN - 1];
         r.read_exact(&mut self.conv_history)?;
         read_f32_slice(&mut r, &mut self.empirical_byte_dist)?;
-        {
-            let t = Arc::get_mut(&mut self.tables)
-                .context("no se puede cargar un cerebro mientras sus tablas están compartidas")?;
-            t.read_from(&mut r)?;
-            t.read_word_tables(&mut r)?;
-        }
+        self.tables = Some(Arc::new(ContextTables::read_all_from(&mut r)?));
         read_f32_slice(&mut r, &mut self.word_df)?;
         r.read_exact(&mut u64_buf)?;
         self.conversational_samples_seen = f64::from_le_bytes(u64_buf);
@@ -918,9 +997,10 @@ impl Memory {
         }
     }
 
-    /// Many-stream training: merges what `workers` learned besides the tables, using the
-    /// `word_df_log` of each worker (only the buckets it incremented) instead of whole slices.
-    pub fn merge_stream_learning(&mut self, workers: &[&Memory], round_bytes: u64) {
+    /// Many-stream `--cortex` training: merges what `workers` learned besides the tables, using
+    /// the `word_df_log` of each worker (only the buckets it incremented) instead of whole slices.
+    /// Skips the legacy linear mixer (`mix_sets`), which `--cortex` does not train.
+    pub fn merge_stream_learning(&mut self, workers: &[&Memory]) {
         if workers.is_empty() {
             return;
         }
@@ -929,12 +1009,6 @@ impl Memory {
             for &i in w.word_df_log.as_deref().unwrap_or(&[]) {
                 self.word_df[i as usize] += 1.0;
             }
-        }
-        let per_merge = (round_bytes as f32 / MERGE_REFERENCE_BYTES as f32).max(MERGE_REFERENCE_READERS as f32);
-        let learned = 1.0 / n.min(per_merge);
-        for s in 0..self.mix_sets.len() {
-            let others: Vec<&[f32]> = workers.iter().map(|w| w.mix_sets[s].as_slice()).collect();
-            merge_slices(&mut self.mix_sets[s], &others, learned, -20.0, 20.0);
         }
         let others: Vec<&[f32]> = workers.iter().map(|w| w.empirical_byte_dist.as_slice()).collect();
         merge_slices(&mut self.empirical_byte_dist, &others, 1.0 / n, 0.0, 1.0);
@@ -947,7 +1021,7 @@ impl Memory {
         }
     }
 
-    /// Many-stream training: copies the merged learning back into a stream's memory.
+    /// Many-stream `--cortex` training: copies the merged learning back into a stream's memory.
     /// `touched` = every `word_df` bucket any worker incremented in this round.
     pub fn copy_stream_learning_from(&mut self, src: &Memory, touched: &[u32]) {
         for &i in touched {
@@ -956,10 +1030,12 @@ impl Memory {
         if let Some(log) = self.word_df_log.as_mut() {
             log.clear();
         }
-        self.mix_sets.clone_from(&src.mix_sets);
         self.empirical_byte_dist = src.empirical_byte_dist;
         self.conversational_samples_seen = src.conversational_samples_seen;
         self.total_steps_trained = src.total_steps_trained;
+        if self.in_response_segment {
+            self.refresh_prompt_word_weights();
+        }
     }
 
     /// Copies every learned part from `src` except the context tables (shared through
@@ -970,6 +1046,9 @@ impl Memory {
         self.empirical_byte_dist = src.empirical_byte_dist;
         self.conversational_samples_seen = src.conversational_samples_seen;
         self.total_steps_trained = src.total_steps_trained;
+        if self.in_response_segment {
+            self.refresh_prompt_word_weights();
+        }
     }
 
     /// Takes over the stream state of `src` (histories, segment state), so a saved brain
@@ -984,6 +1063,7 @@ impl Memory {
         self.word_buf = src.word_buf;
         self.word_len = src.word_len;
         self.prompt_words.clone_from(&src.prompt_words);
+        self.prompt_word_weights_cache.clone_from(&src.prompt_word_weights_cache);
         self.prompt_raw_hash = src.prompt_raw_hash;
         self.prompt_raw_hash_before_sep = src.prompt_raw_hash_before_sep;
         self.prompt_has_content = src.prompt_has_content;

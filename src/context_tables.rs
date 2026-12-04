@@ -107,15 +107,6 @@ impl CountTable {
         }
     }
 
-    /// Removes up to `amount` from `byte` in `row` (never below zero).
-    #[inline]
-    pub fn sub(&mut self, row: usize, byte: u8, amount: f32) {
-        let cell = &mut self.cells[row * VOCAB + byte as usize];
-        let taken = amount.min(*cell);
-        *cell -= taken;
-        self.totals[row] = (self.totals[row] - taken).max(0.0);
-    }
-
     /// Log-probabilities of the 256 next bytes in `row`, with the additive prior.
     /// Returns `true` if the row has ever been seen.
     #[inline]
@@ -131,10 +122,8 @@ impl CountTable {
 
     #[inline]
     fn update(&mut self, row: usize, byte: u8, amount: f32) {
-        if amount >= 0.0 {
+        if amount > 0.0 {
             self.add(row, byte, amount);
-        } else {
-            self.sub(row, byte, -amount);
         }
     }
 
@@ -143,9 +132,11 @@ impl CountTable {
         write_f32s(w, &self.totals)
     }
 
-    fn read_from(&mut self, r: &mut impl Read) -> Result<()> {
-        read_f32s(r, &mut self.cells)?;
-        read_f32s(r, &mut self.totals)
+    fn read_new(rows: usize, r: &mut impl Read) -> Result<Self> {
+        let mut table = Self::new(rows);
+        read_f32s(r, &mut table.cells)?;
+        read_f32s(r, &mut table.totals)?;
+        Ok(table)
     }
 }
 
@@ -222,16 +213,6 @@ impl<const N: usize, const P: usize> Slot<N, P> {
         };
         self.bytes[i] = byte;
         self.counts[i] = units;
-    }
-
-    /// Removes up to `units` from `byte`, if it has a pair.
-    fn sub(&mut self, byte: u8, units: u16) {
-        for i in 0..N {
-            if self.counts[i] > 0 && self.bytes[i] == byte {
-                self.counts[i] = self.counts[i].saturating_sub(units);
-                return;
-            }
-        }
     }
 
     /// Log-probabilities of the 256 next bytes. The escape mass is spread evenly over the
@@ -404,21 +385,16 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
         true
     }
 
-    /// Learns that `byte` followed the context `key` (`amount` > 0) or takes `-amount` away
-    /// from it (`amount` < 0, only if the context is present).
+    /// Learns that `byte` followed the context `key` (`amount` > 0).
     pub fn update(&mut self, key: u64, byte: u8, amount: f32) {
-        let units = (amount.abs() * COUNT_UNIT).round().clamp(1.0, u16::MAX as f32) as u16;
-        let (set, tag) = self.locate(key);
-        if let Some(idx) = self.sets[set].ways.iter().position(|s| s.tag == tag) {
-            if amount >= 0.0 {
-                self.sketch_touch(set, tag);
-                self.sets[set].ways[idx].add(byte, units);
-            } else {
-                self.sets[set].ways[idx].sub(byte, units);
-            }
+        if amount <= 0.0 {
             return;
         }
-        if amount < 0.0 {
+        let units = (amount * COUNT_UNIT).round().clamp(1.0, u16::MAX as f32) as u16;
+        let (set, tag) = self.locate(key);
+        if let Some(idx) = self.sets[set].ways.iter().position(|s| s.tag == tag) {
+            self.sketch_touch(set, tag);
+            self.sets[set].ways[idx].add(byte, units);
             return;
         }
         // New context: admit into a free slot, or compare candidate vs. weakest resident in
@@ -553,7 +529,8 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
         Ok(())
     }
 
-    fn read_from(&mut self, r: &mut impl Read) -> Result<()> {
+    /// Reads geometry first from `r` and allocates the table once with its exact checkpoint size.
+    fn read_new(r: &mut impl Read) -> Result<Self> {
         let mut buf = [0u8; 8];
         r.read_exact(&mut buf)?;
         let n_sets = u64::from_le_bytes(buf) as usize;
@@ -565,22 +542,20 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
             n_sets > 0 && sketch_len.is_power_of_two(),
             "tabla dispersa con geometría inválida en el checkpoint"
         );
-        if n_sets != self.sets.len() || sketch_len != self.sketch.len() {
-            *self = Self::with_geometry(n_sets, sketch_len);
-        }
-        self.sketch_adds = sketch_adds;
+        let mut table = Self::with_geometry(n_sets, sketch_len);
+        table.sketch_adds = sketch_adds;
         // SAFETY: see `write_to`; every bit pattern is a valid `u16`/`u8`.
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(
-                self.sets.as_mut_ptr() as *mut u8,
-                std::mem::size_of_val(self.sets.as_slice()),
+                table.sets.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(table.sets.as_slice()),
             )
         };
         for chunk in bytes.chunks_mut(64 << 20) {
             r.read_exact(chunk)?;
         }
-        r.read_exact(&mut self.sketch)?;
-        Ok(())
+        r.read_exact(&mut table.sketch)?;
+        Ok(table)
     }
 }
 
@@ -610,7 +585,7 @@ pub struct ContextTables {
 }
 
 /// Changes recorded by a parallel reader during a round, one list per table:
-/// `(context key, next byte, amount)`; a negative amount takes counts away.
+/// `(context key, next byte, amount)`.
 #[derive(Clone, Default)]
 pub struct TableLog {
     pub entries: [Vec<(u64, u8, f32)>; NUM_TABLES],
@@ -714,26 +689,27 @@ impl ContextTables {
         self.bridge.write_to(w)
     }
 
-    pub fn read_from(&mut self, r: &mut impl Read) -> Result<()> {
-        self.o1.read_from(r)?;
-        self.o2.read_from(r)?;
-        self.o4.read_from(r)?;
-        self.o7.read_from(r)?;
-        self.o12.read_from(r)?;
-        self.o24.read_from(r)?;
-        self.o48.read_from(r)?;
-        self.bridge.read_from(r)
-    }
-
     /// The word tables, written apart from the others so that brains saved before them load.
     pub fn write_word_tables(&self, w: &mut impl Write) -> Result<()> {
         self.w2.write_to(w)?;
         self.wq.write_to(w)
     }
 
-    pub fn read_word_tables(&mut self, r: &mut impl Read) -> Result<()> {
-        self.w2.read_from(r)?;
-        self.wq.read_from(r)
+    /// Reads all 10 tables (`o1..bridge` followed by `w2`, `wq`) in checkpoint order, reading
+    /// each sparse table's geometry from the stream before allocating so no memory is wasted.
+    pub fn read_all_from(r: &mut impl Read) -> Result<Self> {
+        Ok(Self {
+            o1: CountTable::read_new(VOCAB, r)?,
+            o2: CountTable::read_new(VOCAB * VOCAB, r)?,
+            o4: Sparse20::read_new(r)?,
+            o7: Sparse9::read_new(r)?,
+            o12: Sparse4::read_new(r)?,
+            o24: Sparse4::read_new(r)?,
+            o48: Sparse4::read_new(r)?,
+            bridge: Sparse4::read_new(r)?,
+            w2: Sparse9::read_new(r)?,
+            wq: Sparse9::read_new(r)?,
+        })
     }
 }
 
@@ -906,7 +882,7 @@ mod tests {
         for i in 0..2000u64 {
             let t = (i % NUM_TABLES as u64) as usize;
             let key = if t == T_O1 { i % 256 } else if t == T_O2 { i % 65536 } else { mix64(i % 97) };
-            let amount = if i % 5 == 0 { -0.5 } else { 1.0 };
+            let amount = if i % 5 == 0 { 0.5 } else { 1.0 };
             let byte = (i % 7) as u8;
             direct.update(t, key, byte, amount);
             logs[(i / 1000) as usize].entries[t].push((key, byte, amount));
