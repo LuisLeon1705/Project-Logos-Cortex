@@ -409,12 +409,20 @@ impl Cortex {
         Ok(())
     }
 
-    /// Reads the cortex block written by [`Self::write_to`]; `None` if the checkpoint has none.
+    /// Reads the cortex block written by [`Self::write_to`]; returns `Ok(None)` ONLY on a clean
+    /// 0-byte EOF (checkpoint without a cortex block), and `Err` on truncated or corrupt blocks.
     pub fn read_from(r: &mut dyn Read) -> Result<Option<Self>> {
         let mut magic = [0u8; 4];
-        if r.read_exact(&mut magic).is_err() {
-            return Ok(None);
+        loop {
+            match r.read(&mut magic[..1]) {
+                Ok(0) => return Ok(None),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
+        r.read_exact(&mut magic[1..])
+            .map_err(|e| anyhow::anyhow!("bloque del Córtex truncado al leer la cabecera: {}", e))?;
         let fields = match &magic {
             m if m == CORTEX_MAGIC => 6,
             m if m == CORTEX_MAGIC_V1 => 5,
@@ -598,6 +606,11 @@ mod tests {
         assert_eq!(r.params, c.params);
         assert_eq!(r.adam_m[5], 0.25);
         assert_eq!(r.adam_step, 42);
+
+        // Clean 0-byte EOF -> Ok(None); truncated header or body -> Err.
+        assert!(Cortex::read_from(&mut [].as_slice())?.is_none());
+        assert!(Cortex::read_from(&mut b"CR".as_slice()).is_err());
+        assert!(Cortex::read_from(&mut &buf[..buf.len() - 4]).is_err());
         Ok(())
     }
 

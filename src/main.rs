@@ -361,6 +361,27 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     new_trainer_with_memory(cli, Memory::new())
 }
 
+/// Warns clearly when CLI flags are inactive for the loaded brain or active command mode.
+fn warn_inactive_cli_flags(cli: &Cli, t: &LogosTrainer, resuming_cortex: bool) {
+    if !cli.apagar.is_empty() && t.cortex.is_some() {
+        eprintln!(
+            "[Aviso] --apagar solo afecta a la mezcla lineal de tablas; en un cerebro con Córtex no desactiva las compuertas del Córtex."
+        );
+    }
+    if (cli.releer.is_some_and(|n| n >= 2) || cli.inhibir.is_some_and(|x| x > 0.0))
+        && t.guide_opts.alpha <= 0.0
+    {
+        eprintln!(
+            "[Aviso] --releer / --inhibir están inactivos porque --guia es 0 (actívalos junto con --guia > 0)."
+        );
+    }
+    if resuming_cortex && cli.q_capas.is_some() {
+        eprintln!(
+            "[Aviso] --q-capas se ignora al reanudar un cerebro que ya tiene Córtex (usa --desde-cero para cambiar su arquitectura)."
+        );
+    }
+}
+
 /// Builds a trainer with the saved brain without pre-allocating empty 11.2 GiB tables first;
 /// fails with a clear message if no checkpoint exists.
 fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
@@ -371,6 +392,7 @@ fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
             t.config.checkpoint_path.display()
         );
     }
+    warn_inactive_cli_flags(cli, &t, false);
     println!(
         "[Cerebro] '{}' cargado ({} bytes aprendidos, {} preguntas/respuestas vistas)",
         t.config.checkpoint_path.display(),
@@ -386,6 +408,7 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
     let mut t = if !cli.desde_cero && cfg.checkpoint_path.exists() {
         let mut t = new_trainer_with_memory(cli, Memory::empty_shell())?;
         t.load_checkpoint_if_present()?;
+        warn_inactive_cli_flags(cli, &t, cli.cortex && t.cortex.is_some());
         println!(
             "[Cerebro] Continuando '{}' ({} bytes aprendidos)",
             t.config.checkpoint_path.display(),
@@ -404,7 +427,9 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
         } else {
             println!("[Cerebro] No hay cerebro guardado: se crea uno nuevo.");
         }
-        new_trainer(cli)?
+        let t = new_trainer(cli)?;
+        warn_inactive_cli_flags(cli, &t, false);
+        t
     };
 
     let stop = Arc::new(AtomicBool::new(false));

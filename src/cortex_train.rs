@@ -225,14 +225,16 @@ impl LogosTrainer {
         );
         println!("==========================================================================================");
 
+        // Initialize the dataset cursor and budgets BEFORE starting the session clock so lazy
+        // `InstruccionesJsonl` byte counting does not skew window #0 throughput.
+        let mut cursor = MixCursor::new(sources);
+        // Session budget of each dataset (as the pacing sees it), for the mix telemetry.
+        let budgets: Vec<Option<u64>> = sources.iter().map(|w| w.source.remaining_training_bytes()).collect();
         let start = Instant::now();
         let mut last_save = Instant::now();
         let mut session_bytes: u64 = 0;
         let mut handed_out: u64 = 0;
         let mut next_telemetry = self.config.telemetry_interval as u64;
-        let mut cursor = MixCursor::new(sources);
-        // Session budget of each dataset (as the pacing sees it), for the mix telemetry.
-        let budgets: Vec<Option<u64>> = sources.iter().map(|w| w.source.remaining_training_bytes()).collect();
         let (mut t_gpu, mut t_cpu, mut t_merge) = (0.0f64, 0.0f64, 0.0f64);
         let mut window_idx: u64 = 0;
         let mut data_left = true;

@@ -559,6 +559,8 @@ pub struct SampleSource {
     /// Bytes de texto de una vuelta completa (exacto en JSON; tamaño del archivo en streaming;
     /// calculado bajo demanda en `InstruccionesJsonl` para no leer ~1.2 GB al abrir).
     pass_bytes: OnceLock<u64>,
+    /// Bytes leídos en la vuelta actual (permite calcular `done_in_pass` también en streaming).
+    bytes_in_pass: u64,
     /// Bytes de entrenamiento entregados en esta sesión.
     pub session_bytes: u64,
     /// Límite de bytes de entrenamiento por sesión (`max_mb` de `datasets.json`).
@@ -601,6 +603,7 @@ impl SampleSource {
             epochs: 0,
             max_epochs: 0,
             pass_bytes,
+            bytes_in_pass: 0,
             session_bytes: 0,
             max_train_bytes: None,
         })
@@ -638,10 +641,12 @@ impl SampleSource {
                 let ord = self.ordinal;
                 self.ordinal += 1;
                 self.consumed += 1;
+                self.bytes_in_pass += s.len() as u64;
                 return Ok((ord, s));
             }
             // Fin del archivo: volver al principio
             self.ordinal = 0;
+            self.bytes_in_pass = 0;
             self.epochs += 1;
             if let SourceKind::Stream(reader) = &mut self.kind {
                 *reader = None;
@@ -659,7 +664,14 @@ impl SampleSource {
         }
         let done_in_pass = match self.known_len() {
             Some(len) if len > 0 => self.ordinal as f64 / len as f64,
-            _ => 0.0,
+            _ => {
+                let pb = self.pass_bytes();
+                if pb > 0 {
+                    (self.bytes_in_pass as f64 / pb as f64).min(1.0)
+                } else {
+                    0.0
+                }
+            }
         };
         let passes_left = (self.max_epochs as f64 - self.epochs as f64 - done_in_pass).max(0.0);
         let train_share = 1.0 - 1.0 / HOLDOUT_EVERY as f64;
@@ -674,19 +686,35 @@ impl SampleSource {
     }
 
     /// Siguiente muestra de entrenamiento (salta las reservadas para evaluación), o `None`
-    /// si el dataset ya dio todas sus vueltas permitidas.
+    /// si el dataset ya dio todas sus vueltas permitidas. No incrementa `consumed` ni lee
+    /// muestras de la vuelta siguiente una vez agotado.
     pub fn next_training_sample(&mut self) -> Result<Option<String>> {
+        let mut wrapped = false;
         loop {
             if self.exhausted() {
                 return Ok(None);
             }
-            let (ord, s) = self.next_sample()?;
-            if self.exhausted() {
-                return Ok(None);
-            }
-            if !is_holdout(ord) {
-                self.session_bytes += s.len() as u64;
-                return Ok(Some(s));
+            if let Some(s) = self.read_one()? {
+                wrapped = false;
+                let ord = self.ordinal;
+                self.ordinal += 1;
+                self.consumed += 1;
+                self.bytes_in_pass += s.len() as u64;
+                if !is_holdout(ord) {
+                    self.session_bytes += s.len() as u64;
+                    return Ok(Some(s));
+                }
+            } else {
+                if wrapped {
+                    bail!("{:?} no contiene ninguna muestra válida", self.path);
+                }
+                wrapped = true;
+                self.ordinal = 0;
+                self.bytes_in_pass = 0;
+                self.epochs += 1;
+                if let SourceKind::Stream(reader) = &mut self.kind {
+                    *reader = None;
+                }
             }
         }
     }
@@ -897,6 +925,38 @@ mod tests {
         // Exact sample lengths: "P: Hola R: Mundo\u{3}" (17) + "P: Dos R: Tres\u{3}" (15) = 32 bytes.
         assert_eq!(src.pass_bytes.get().copied(), Some(32));
         assert!(rem > 0 && rem <= 32);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_done_in_pass_and_exhausted_consumed_are_exact() -> Result<()> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("logos_cortex_stream_exhaust_test.jsonl");
+        {
+            let mut f = File::create(&path)?;
+            for i in 0..10 {
+                writeln!(f, r#"{{"instruction":"q{}","output":"respuesta {}"}}"#, i, i)?;
+            }
+        }
+        let mut src = SampleSource::open("stream-test", &path, Formato::InstruccionesJsonl)?;
+        src.max_epochs = 1;
+        let initial_rem = src.remaining_training_bytes().unwrap();
+        let mut count = 0u64;
+        for _ in 0..5 {
+            assert!(src.next_training_sample()?.is_some());
+            count += 1;
+        }
+        let mid_rem = src.remaining_training_bytes().unwrap();
+        assert!(mid_rem < initial_rem, "streaming remaining bytes must decrease mid-pass ({mid_rem} vs {initial_rem})");
+        while src.next_training_sample()?.is_some() {
+            count += 1;
+        }
+        let _ = fs::remove_file(&path);
+        assert_eq!(count, 10);
+        assert_eq!(src.consumed, 10, "consumed must not increment past exhausted pass");
+        assert!(src.exhausted());
+        assert!(src.next_training_sample()?.is_none());
+        assert_eq!(src.consumed, 10, "repeated calls after exhaustion must not change consumed");
         Ok(())
     }
 }

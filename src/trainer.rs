@@ -174,11 +174,27 @@ impl LogosTrainer {
     }
 
     /// Reads a progress file without needing a trainer (used by `logos estado`).
+    /// Warns explicitly if an existing progress file cannot be read or parsed.
     pub fn progress_from_path(path: &std::path::Path) -> BTreeMap<String, u64> {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+            Err(e) => {
+                eprintln!("[Aviso] No se pudo leer '{}': {}", path.display(), e);
+                return BTreeMap::new();
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(map) => map,
+            Err(e) => {
+                eprintln!(
+                    "[Aviso] '{}' está corrupto y se ignorará (se reanudará desde 0): {}",
+                    path.display(),
+                    e
+                );
+                BTreeMap::new()
+            }
+        }
     }
 
     fn save_progress_state(&self, sources: &[WeightedSource]) -> Result<()> {
@@ -1283,29 +1299,44 @@ pub struct GuideOptions {
 /// probability with the question is at least this fraction of the best one are steered.
 pub const GUIDE_PLAUSIBILITY: f32 = 0.05;
 
-/// Contrastive combination `(1 + a) * lc - a * lu` with the adaptive plausibility constraint of
-/// contrastive decoding (Li et al. 2023): it is applied only to the bytes whose probability with
-/// the question is at least `plaus` times the best one. Bytes below the threshold are masked to
-/// `-inf` so they cannot beat plausible candidates or steal probability mass under softmax /
-/// sampling. `END_OF_SAMPLE` never receives contrastive boost (when plausible, it keeps
-/// `lc[END_OF_SAMPLE]` intact so word-boundary guidance does not force premature stops).
-/// When `a <= 0.0`, `lc` is returned untouched. `plaus <= 0.0` disables masking.
+/// Exact log-softmax of 256 logits in `f64` for shift-invariant log-probabilities.
+#[inline]
+fn log_softmax(logits: &[f32; BYTE_VOCAB]) -> [f32; BYTE_VOCAB] {
+    let max = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let sum: f64 = logits.iter().map(|&v| ((v - max) as f64).exp()).sum();
+    let lse = max as f64 + sum.ln();
+    let mut out = [0.0f32; BYTE_VOCAB];
+    for (o, &v) in out.iter_mut().zip(logits.iter()) {
+        *o = (v as f64 - lse) as f32;
+    }
+    out
+}
+
+/// Contrastive combination `(1 + a) * log_softmax(lc) - a * log_softmax(lu)` with the adaptive
+/// plausibility constraint of contrastive decoding (Li et al. 2023). Normalizing both streams to
+/// log-probabilities removes any constant logit offset between conditional and unconditional
+/// branches, keeping `END_OF_SAMPLE` on the exact same scale (`pot[0x03] = lp_c[0x03]`, without
+/// contrastive boost or artificial suppression). Bytes with `lp_c[b] < max(lp_c) + ln(plaus)`
+/// are masked to `-inf`. When `a <= 0.0`, `lc` is returned untouched. `plaus <= 0.0` disables
+/// masking.
 pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, plaus: f32) -> [f32; BYTE_VOCAB] {
     if a <= 0.0 {
         return *lc;
     }
+    let lp_c = log_softmax(lc);
+    let lp_u = log_softmax(lu);
     let end = END_OF_SAMPLE as usize;
     let mut pot = [f32::NEG_INFINITY; BYTE_VOCAB];
     if plaus <= 0.0 {
         for b in 0..BYTE_VOCAB {
-            pot[b] = if b == end { lc[b] } else { (1.0 + a) * lc[b] - a * lu[b] };
+            pot[b] = if b == end { lp_c[b] } else { (1.0 + a) * lp_c[b] - a * lp_u[b] };
         }
         return pot;
     }
-    let thr = lc.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
+    let thr = lp_c.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
     for b in 0..BYTE_VOCAB {
-        if lc[b] >= thr {
-            pot[b] = if b == end { lc[b] } else { (1.0 + a) * lc[b] - a * lu[b] };
+        if lp_c[b] >= thr {
+            pot[b] = if b == end { lp_c[b] } else { (1.0 + a) * lp_c[b] - a * lp_u[b] };
         }
     }
     pot
@@ -2073,14 +2104,16 @@ mod tests {
         // Extreme unconditional dip on END_OF_SAMPLE that previously caused premature stopping.
         lu[end] = -40.0;
 
+        let lp_c = log_softmax(&lc);
+        let lp_u = log_softmax(&lu);
         for plaus in [0.0, GUIDE_PLAUSIBILITY] {
             let pot = contrast(&lc, &lu, 2.0, plaus);
             assert_eq!(
                 pot[end].to_bits(),
-                lc[end].to_bits(),
-                "END_OF_SAMPLE must keep lc[0x03] without contrastive boost (plaus={plaus})"
+                lp_c[end].to_bits(),
+                "END_OF_SAMPLE must keep lp_c[0x03] without contrastive boost (plaus={plaus})"
             );
-            let expected_x = 3.0 * lc[b'x' as usize] - 2.0 * lu[b'x' as usize];
+            let expected_x = 3.0 * lp_c[b'x' as usize] - 2.0 * lp_u[b'x' as usize];
             assert!((pot[b'x' as usize] - expected_x).abs() < 1e-6);
         }
 
@@ -2099,6 +2132,74 @@ mod tests {
         assert!(
             raw_scale > masked_only_scale,
             "raw scale ({raw_scale}) should stay larger than masked-only scale ({masked_only_scale})"
+        );
+    }
+
+    #[test]
+    fn contrast_is_shift_invariant_and_preserves_eos_balance() {
+        let end = END_OF_SAMPLE as usize;
+        let mut lc = [-9.0f32; BYTE_VOCAB];
+        let mut lu = [-9.0f32; BYTE_VOCAB];
+        lc[end] = 0.0;
+        lc[b'a' as usize] = -0.3;
+        lc[b'b' as usize] = -1.2;
+        lu[end] = -0.4;
+        lu[b'a' as usize] = -0.3;
+        lu[b'b' as usize] = -0.8;
+
+        // Large asymmetric constant offsets must leave `contrast()` invariant.
+        let mut lc_shift = lc;
+        let mut lu_shift = lu;
+        for b in 0..BYTE_VOCAB {
+            lc_shift[b] += 17.5;
+            lu_shift[b] -= 23.0;
+        }
+        for plaus in [0.0, GUIDE_PLAUSIBILITY] {
+            let p0 = contrast(&lc, &lu, 2.0, plaus);
+            let p1 = contrast(&lc_shift, &lu_shift, 2.0, plaus);
+            for b in 0..BYTE_VOCAB {
+                if p0[b].is_finite() || p1[b].is_finite() {
+                    assert!(
+                        (p0[b] - p1[b]).abs() < 1e-4,
+                        "shift invariance violated at byte {b} (plaus={plaus}): {} vs {}",
+                        p0[b],
+                        p1[b]
+                    );
+                } else {
+                    assert_eq!(p0[b], p1[b]);
+                }
+            }
+        }
+
+        // Balance check 1: when conditional and unconditional distributions are identical up to
+        // a large constant shift (e.g. lu shifted down by -10.0), EOS must NOT be suppressed
+        // relative to other bytes when EOS is already the top conditional token.
+        let mut lu_same_shifted = lc;
+        for v in lu_same_shifted.iter_mut() {
+            *v -= 10.0;
+        }
+        let pot_same = contrast(&lc, &lu_same_shifted, 2.0, GUIDE_PLAUSIBILITY);
+        assert!(
+            pot_same[end] > pot_same[b'a' as usize],
+            "EOS was artificially suppressed by logit offset: eos={} vs 'a'={}",
+            pot_same[end],
+            pot_same[b'a' as usize]
+        );
+
+        // Balance check 2: when 'a' is the top conditional token and `lu[0x03]` plunges by -40,
+        // EOS must NOT be artificially boosted above 'a'.
+        let mut lc2 = [-9.0f32; BYTE_VOCAB];
+        let mut lu2 = [-9.0f32; BYTE_VOCAB];
+        lc2[b'a' as usize] = 0.0;
+        lc2[end] = -1.0;
+        lu2[b'a' as usize] = 0.0;
+        lu2[end] = -40.0;
+        let pot2 = contrast(&lc2, &lu2, 2.0, GUIDE_PLAUSIBILITY);
+        assert!(
+            pot2[b'a' as usize] > pot2[end],
+            "EOS was artificially amplified above top token: 'a'={} vs eos={}",
+            pot2[b'a' as usize],
+            pot2[end]
         );
     }
 
