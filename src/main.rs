@@ -98,6 +98,8 @@ OPCIONES
                             y (peso de los bytes de la pregunta, 0.25)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
+  --ejecutar-rust           En chat/preguntar compila y ejecuta bloques ```rust con fn main
+                            (desactivado por defecto por seguridad)
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
   --datasets <ruta>         Registro de datasets (por defecto datasets.json)
 
@@ -151,6 +153,7 @@ struct Cli {
     tramo_respuesta: Option<usize>,
     peso_pregunta: Option<f32>,
     detalles: bool,
+    ejecutar_rust: bool,
     cerebro: Option<PathBuf>,
     datasets: Option<PathBuf>,
 }
@@ -222,6 +225,7 @@ fn parse_cli() -> Result<Cli> {
             "--guia" | "--guía" => cli.guia = Some(value(&mut i, a)?.parse().context("--guia")?),
             "--largo" | "--max-bytes" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
+            "--ejecutar-rust" => cli.ejecutar_rust = true,
             "--cerebro" => cli.cerebro = Some(PathBuf::from(value(&mut i, a)?)),
             "--datasets" => cli.datasets = Some(PathBuf::from(value(&mut i, a)?)),
             "-h" | "--help" | "--ayuda" => cli.command = "ayuda".to_string(),
@@ -495,14 +499,26 @@ fn cmd_medir(cli: &Cli) -> Result<()> {
     let measured = cli.bytes.unwrap_or(5_000) as usize;
     let mut data: Vec<u8> = Vec::with_capacity(warmup + measured);
     'fill: loop {
+        let mut progress = false;
         for ws in sources.iter_mut() {
             if let Some(sample) = ws.source.next_training_sample()? {
                 data.extend(sample.bytes());
+                progress = true;
             }
             if data.len() >= warmup + measured {
                 break 'fill;
             }
         }
+        if !progress {
+            break;
+        }
+    }
+    if data.len() <= warmup {
+        bail!(
+            "No hay suficientes bytes de entrenamiento para medir ({} disponibles, se necesitan más de {} de calentamiento)",
+            data.len(),
+            warmup
+        );
     }
     data.truncate(warmup + measured);
     let mut seeded = Cli {
@@ -597,13 +613,15 @@ fn run() -> Result<()> {
             // Never saved afterwards: evaluation must not change the brain on disk.
             t.evaluate(&mut sources, cli.muestras.unwrap_or(30), cli.largo.unwrap_or(trainer::GEN_EVAL_LEN))
         }
-        "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(2000), cli.detalles),
+        "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(2000), cli.detalles, cli.ejecutar_rust),
         "preguntar" => {
             let q = cli.text.clone().context("Uso: logos preguntar \"tu pregunta\"")?;
             let mut t = trained_trainer(&cli)?;
             let r = t.answer(&q, cli.largo.unwrap_or(2000), cli.detalles)?;
             println!("\nlogos> {}\n", r);
-            trainer::compile_rust_block_if_present(&r);
+            if cli.ejecutar_rust {
+                trainer::compile_rust_block_if_present(&r);
+            }
             Ok(())
         }
         "continuar" => {
@@ -767,5 +785,31 @@ mod tests {
         let mut lp = [0.0f32; BYTE_VOCAB];
         t.memory.tables.o1.log_probs(b'a' as usize, &mut lp);
         assert!(lp[b'b' as usize] > lp[b'c' as usize]);
+    }
+
+    /// Empty prompt baseline `"P:  R: "` (used by contrastive guidance) must leave `prompt_words`
+    /// completely empty (no `'R'` contamination in `prompt_raw_hash`) and `q_cnt == 0.0`.
+    /// A real prompt containing `"P: "` inside it must not wipe its extracted keywords.
+    #[test]
+    fn test_empty_prompt_baseline_and_protocol_isolation() {
+        let dims = cortex::Dims { d: 16, l: 2, e: 8, f: 64, k: cortex::K_TABLES, q: 1 };
+        let cx = cortex::Cortex::new(dims, 5);
+        let mut mem = Memory::with_table_divisor(1024);
+        let mut st = cortex::CortexState::new(dims);
+
+        trainer::read_input_into(&mut mem, Some((&cx, &mut st)), "P:  R: ");
+        assert!(mem.in_response_segment);
+        assert!(!mem.in_prompt_segment);
+        assert!(mem.prompt_words.is_empty(), "empty prompt must not create a phantom keyword");
+        assert_eq!(mem.prompt_top_word, 0);
+        assert_eq!(st.q_cnt, 0.0, "empty prompt must not accumulate protocol bytes into q");
+        assert!(st.q_sum.iter().all(|&v| v == 0.0));
+
+        // Real prompt that contains "P: " inside the question text must preserve earlier keywords.
+        let mut st2 = cortex::CortexState::new(dims);
+        trainer::read_input_into(&mut mem, Some((&cx, &mut st2)), "P: explica P: en logica R: ");
+        assert!(mem.in_response_segment);
+        assert_eq!(mem.prompt_words.len(), 2, "mid-prompt 'P: ' must not wipe prompt_words");
+        assert!(st2.q_cnt > 0.0, "non-empty prompt must accumulate into q");
     }
 }

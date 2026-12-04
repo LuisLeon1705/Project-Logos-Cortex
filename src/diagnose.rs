@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 
 use crate::cortex::{Cortex, CortexState, K_TABLES, TABLE_NAMES};
-use crate::datasets::HoldoutScan;
+use crate::datasets::collect_holdout_split;
 use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use crate::trainer::{EndRule, GenAcc, LogosTrainer, StopReason, WeightedSource, ends_with_protocol_marker, generate_answer_rule, nll_at, read_input_into};
 
@@ -105,26 +105,7 @@ impl LogosTrainer {
         // The same held-out samples `evaluar` reports (odd ones), conversational only.
         let mut qa: Vec<(String, String, String)> = Vec::new();
         for ws in sources.iter_mut() {
-            let (mut c, mut r) = (0usize, Vec::new());
-            let mut scanned = 0u64;
-            let mut scan = HoldoutScan::new(self.reserva);
-            let scan_limit = scan.scan_limit(samples_per_source);
-            while r.len() < samples_per_source && scanned < scan_limit {
-                let (ord, sample) = ws.source.next_sample()?;
-                scanned += 1;
-                if ord == 0 && scanned > 1 && !scan.is_current() {
-                    break; // a whole pass (the usual split keeps its old behaviour: small
-                           // datasets repeat their held-out samples, as in every earlier figure)
-                }
-                if !scan.held(ord, &sample) {
-                    continue;
-                }
-                if c <= r.len() {
-                    c += 1;
-                } else {
-                    r.push(sample);
-                }
-            }
+            let (_c, r, _scanned) = collect_holdout_split(&mut ws.source, self.reserva, samples_per_source)?;
             for smp in r {
                 if let Some(i) = smp.find(" R: ") {
                     let q = smp[..i].trim_start_matches("P: ").to_string();
@@ -416,26 +397,6 @@ impl LogosTrainer {
     }
 }
 
-/// Potentials of the cortex for the next byte after `history` (generation step; `mem` has the
-/// conversation state, `st` the cortex state).
-fn cortex_potentials(cx: &Cortex, mem: &Memory, st: &mut CortexState, history: &[u8; HISTORY_LEN], feat: &mut [f32], logp: &mut [f32]) -> [f32; BYTE_VOCAB] {
-    let scores = mem.component_scores(history);
-    crate::cortex::table_features(&scores, mem, feat);
-    crate::cortex::table_logp(&scores, logp);
-    let prev = history[HISTORY_LEN - 1];
-    let mut flags = crate::cortex::FLAG_VALID;
-    if prev == END_OF_SAMPLE {
-        flags |= crate::cortex::FLAG_RESET;
-    }
-    if mem.in_prompt_segment {
-        flags |= crate::cortex::FLAG_PROMPT;
-    }
-    if mem.in_response_segment {
-        flags |= crate::cortex::FLAG_RESP;
-    }
-    cx.step(st, prev, feat, logp, flags)
-}
-
 /// Greedy generation guided by contrast with the question: each byte maximizes
 /// `(1 + alpha) * logits(with the question) - alpha * logits(without it)` (minus the same
 /// anti-loop penalty as normal generation). Both states read every chosen byte.
@@ -456,20 +417,29 @@ fn generate_guided(
     let mut out: Vec<u8> = Vec::with_capacity(max_len);
     let mut recent: Vec<(usize, u8)> = Vec::new();
     for _ in 0..max_len {
-        let lc = cortex_potentials(cx, mc, sc, &hc, &mut feat, &mut logp);
-        let lu = if alpha != 0.0 { cortex_potentials(cx, mu, su, &hu, &mut feat, &mut logp) } else { [0.0f32; BYTE_VOCAB] };
+        let lc = crate::trainer::cortex_potentials(cx, mc, sc, &hc, &mut feat, &mut logp);
+        let lu = if alpha != 0.0 { crate::trainer::cortex_potentials(cx, mu, su, &hu, &mut feat, &mut logp) } else { [0.0f32; BYTE_VOCAB] };
         let prev = hc[HISTORY_LEN - 1];
         let at_word_start = !(prev.is_ascii_alphanumeric() || prev >= 0x80);
         let a = if word_start && !at_word_start { 0.0 } else { alpha };
         let pot = crate::trainer::contrast(&lc, &lu, a, crate::trainer::GUIDE_PLAUSIBILITY);
         let bucket = crate::context_tables::context_key(&hc, 0x0C00_0000_0000_000C) as usize;
-        let max_p = pot.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-        let mean_p = pot.iter().sum::<f32>() / BYTE_VOCAB as f32;
-        let penalty = 0.5 * (max_p - mean_p).max(1e-3);
+        let mut max_p = f32::NEG_INFINITY;
+        let mut sum_p = 0.0f32;
+        let mut cnt_p = 0usize;
+        for &v in pot.iter() {
+            if v.is_finite() {
+                max_p = max_p.max(v);
+                sum_p += v;
+                cnt_p += 1;
+            }
+        }
+        let mean_p = if cnt_p > 0 { sum_p / cnt_p as f32 } else { 0.0 };
+        let penalty = if cnt_p > 1 { 0.5 * (max_p - mean_p).max(1e-3) } else { 0.0 };
         let mut best = (b' ', f32::NEG_INFINITY);
         for (b, &p) in pot.iter().enumerate() {
             let c = b as u8;
-            if c < 0x20 && c != b'\n' && c != END_OF_SAMPLE {
+            if !p.is_finite() || (c < 0x20 && c != b'\n' && c != END_OF_SAMPLE) {
                 continue;
             }
             let mut w = p;
@@ -478,6 +448,17 @@ fn generate_guided(
             }
             if w > best.1 {
                 best = (c, w);
+            }
+        }
+        if !best.1.is_finite() {
+            for (b, &p) in lc.iter().enumerate() {
+                let c = b as u8;
+                if !p.is_finite() || (c < 0x20 && c != b'\n' && c != END_OF_SAMPLE) {
+                    continue;
+                }
+                if p > best.1 {
+                    best = (c, p);
+                }
             }
         }
         let c = best.0;

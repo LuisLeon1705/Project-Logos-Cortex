@@ -667,4 +667,23 @@ mod tests {
         eprintln!("peor error del gradiente: {worst:.3} de la tolerancia, en {} parámetros", checks.len());
         Ok(())
     }
+
+    /// `adamw` must skip the update without corrupting `params`, `m1` or `m2` when the gradient
+    /// norm is NaN or Inf.
+    #[test]
+    fn adamw_skips_nan_gradient() -> Result<()> {
+        let dims = Dims { d: 8, l: 1, e: 4, f: 64, k: K_TABLES, q: 1 };
+        let c = Cortex::new(dims, 19);
+        let mut gpu = GpuCortex::new(&c, 2, 2, 4, Hyper::default(), false)?;
+        let mut bad_grads = vec![0.01f32; c.layout.total];
+        bad_grads[0] = f32::NAN;
+        gpu.stream.memcpy_htod(&bad_grads, &mut gpu.grads)?;
+        gpu.optimizer_step(1e-2)?;
+        let mut after = c.clone();
+        gpu.download(&mut after)?;
+        assert_eq!(after.params, c.params, "NaN gradient corrupted parameters");
+        assert!(after.adam_m.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(after.adam_v.iter().all(|v| v.is_finite() && *v == 0.0));
+        Ok(())
+    }
 }

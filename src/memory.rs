@@ -194,6 +194,11 @@ pub struct Memory {
     pub prompt_words: Vec<u64>,
     /// FNV-1a hash of every normalized alphanumeric byte of the current prompt.
     pub prompt_raw_hash: u64,
+    /// Snapshot of `prompt_raw_hash` taken right before a candidate `" R: "` separator (`' '` + `'R'`),
+    /// restored when `" R: "` closes the prompt so the `'R'` of the protocol never contaminates it.
+    pub prompt_raw_hash_before_sep: u64,
+    /// True once at least one real (non-protocol, non-leading-space) prompt byte has been read.
+    pub prompt_has_content: bool,
     /// The prompt word with the highest learned rarity (0 = none), for the `wq` word table.
     pub prompt_top_word: u64,
     /// Structural code balance counters (`{}` braces, `()` parens, `[]` brackets).
@@ -240,6 +245,8 @@ impl Memory {
             word_len: 0,
             prompt_words: Vec::with_capacity(MAX_PROMPT_WORDS),
             prompt_raw_hash: RAW_PROMPT_SEED,
+            prompt_raw_hash_before_sep: RAW_PROMPT_SEED,
+            prompt_has_content: false,
             prompt_top_word: 0,
             brace_depth: 0,
             paren_depth: 0,
@@ -362,11 +369,13 @@ impl Memory {
         self.prompt_raw_hash = (self.prompt_raw_hash ^ ch as u64).wrapping_mul(0x1000_0000_01B3);
     }
 
-    /// Called when ` R: ` closes the prompt: applies the empty-prompt fallback and,
-    /// while learning, counts each prompt word once in the document-frequency table.
+    /// Called when ` R: ` closes the prompt: restores `prompt_raw_hash` to before the separator's
+    /// `'R'`, applies the function-word-only fallback and, while learning, counts each prompt word
+    /// once in the document-frequency table.
     fn close_prompt_segment(&mut self) {
-        // The trailing 'R' of " R: " was buffered as a 1-char word and is discarded.
         self.word_len = 0;
+        self.prompt_raw_hash = self.prompt_raw_hash_before_sep;
+        self.prompt_has_content = false;
         if self.prompt_words.is_empty() && self.prompt_raw_hash != RAW_PROMPT_SEED {
             // Prompt made only of function words (e.g. "que"): key it by its raw bytes
             // instead of a shared constant, so it cannot collide with other such prompts.
@@ -425,6 +434,16 @@ impl Memory {
         (w2, wq)
     }
 
+    /// True when the cortex's current input byte (`prev_byte`) belongs to real prompt content
+    /// (excluding the `"P: "` prefix, leading spaces of an empty prompt, and the `" R:"` separator).
+    #[inline]
+    pub fn in_prompt_content(&self) -> bool {
+        self.in_prompt_segment
+            && self.prompt_has_content
+            && !self.conv_history.ends_with(b" R")
+            && !self.conv_history.ends_with(b" R:")
+    }
+
     /// Updates `conv_history` and the prompt/answer segment state with byte `x`.
     #[inline]
     pub fn update_conversational_topic_state(&mut self, prev_raw: u8, x: u8) {
@@ -434,18 +453,22 @@ impl Memory {
         if x == END_OF_SAMPLE {
             self.in_prompt_segment = false;
             self.in_response_segment = false;
+            self.prompt_has_content = false;
             self.word_len = 0;
             return;
         }
 
-        // Start of a `P: ` conversational prompt segment
+        // Start of a `P: ` conversational prompt segment (never re-trigger mid-prompt or in answer)
         if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: "
+            && !self.in_prompt_segment
             && !self.in_response_segment
         {
             self.in_prompt_segment = true;
+            self.prompt_has_content = false;
             self.word_len = 0;
             self.prompt_words.clear();
             self.prompt_raw_hash = RAW_PROMPT_SEED;
+            self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
             self.prompt_top_word = 0;
             return;
         }
@@ -461,6 +484,15 @@ impl Memory {
         }
 
         if self.in_prompt_segment {
+            let is_sep_prefix = self.conv_history.ends_with(b" R") || self.conv_history.ends_with(b" R:");
+            if x != b' ' && !is_sep_prefix {
+                self.prompt_has_content = true;
+            }
+            // Snapshot hash before a potential `" R: "` separator so `'R'` never contaminates
+            // `prompt_raw_hash` if the prompt closes right after.
+            if prev_raw == b' ' && x == b'R' {
+                self.prompt_raw_hash_before_sep = self.prompt_raw_hash;
+            }
             // Normalize UTF-8 Spanish accents (`0xC3 0x..`) into ASCII lowercase letters
             if prev_raw == 0xC3 {
                 let folded = match x {
@@ -506,6 +538,8 @@ impl Memory {
         self.word_len = 0;
         self.prompt_words.clear();
         self.prompt_raw_hash = RAW_PROMPT_SEED;
+        self.prompt_raw_hash_before_sep = RAW_PROMPT_SEED;
+        self.prompt_has_content = false;
         self.prompt_top_word = 0;
         self.brace_depth = 0;
         self.paren_depth = 0;
@@ -951,6 +985,8 @@ impl Memory {
         self.word_len = src.word_len;
         self.prompt_words.clone_from(&src.prompt_words);
         self.prompt_raw_hash = src.prompt_raw_hash;
+        self.prompt_raw_hash_before_sep = src.prompt_raw_hash_before_sep;
+        self.prompt_has_content = src.prompt_has_content;
         self.prompt_top_word = src.prompt_top_word;
         self.brace_depth = src.brace_depth;
         self.paren_depth = src.paren_depth;

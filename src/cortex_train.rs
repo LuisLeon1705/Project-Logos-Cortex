@@ -304,11 +304,14 @@ impl LogosTrainer {
                     res = gpu.synchronize();
                 }
                 let g = tg.elapsed().as_secs_f64();
-                let c = producer.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0);
+                let c: Result<f64> = match producer {
+                    Some(h) => h.join().map_err(|_| anyhow::anyhow!("el hilo productor de CPU terminó con pánico")),
+                    None => Ok(0.0),
+                };
                 (res.map(|_| g), c)
             });
             t_gpu += gpu_res?;
-            t_cpu += cpu_secs;
+            t_cpu += cpu_secs?;
             session_bytes += cur.bytes;
             window_idx += 1;
 

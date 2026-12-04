@@ -115,6 +115,36 @@ impl HoldoutScan {
     }
 }
 
+/// Collects disjoint calibration (`calib`) and report (`report`) held-out samples from `source`,
+/// stopping after at most one full pass over the file (`ord == 0 && scanned > 1`) even in
+/// `Reserva::Actual` so small datasets never wrap around and leak samples between sets.
+pub fn collect_holdout_split(
+    source: &mut SampleSource,
+    reserva: Reserva,
+    samples_per_source: usize,
+) -> Result<(Vec<String>, Vec<String>, u64)> {
+    let (mut c, mut r) = (Vec::new(), Vec::new());
+    let mut scanned = 0u64;
+    let mut scan = HoldoutScan::new(reserva);
+    let scan_limit = scan.scan_limit(samples_per_source);
+    while r.len() < samples_per_source && scanned < scan_limit {
+        let (ord, sample) = source.next_sample()?;
+        scanned += 1;
+        if ord == 0 && scanned > 1 {
+            break;
+        }
+        if !scan.held(ord, &sample) {
+            continue;
+        }
+        if c.len() <= r.len() {
+            c.push(sample);
+        } else {
+            r.push(sample);
+        }
+    }
+    Ok((c, r, scanned))
+}
+
 /// Formato de un archivo de dataset.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -778,6 +808,32 @@ mod tests {
     fn holdout_is_one_in_fifty() {
         let held = (0..1000u64).filter(|&i| is_holdout(i)).count();
         assert_eq!(held, 20);
+    }
+
+    #[test]
+    fn holdout_split_is_disjoint_and_never_wraps_small_datasets() -> Result<()> {
+        use std::collections::HashSet;
+        use std::io::Write;
+        let path = std::env::temp_dir().join("logos_cortex_holdout_disjoint_test.jsonl");
+        {
+            let mut f = File::create(&path)?;
+            // 150 unique samples -> exactly 3 held-out samples (ordinals 49, 99, 149).
+            for i in 0..150 {
+                writeln!(f, r#"{{"text":"muestra unica numero {}"}}"#, i)?;
+            }
+        }
+        let mut src = SampleSource::open("small-test", &path, Formato::JsonlTexto)?;
+        let (calib, report, _scanned) = collect_holdout_split(&mut src, Reserva::Actual, 30)?;
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(calib.len(), 2, "must stop after 1 pass instead of wrapping");
+        assert_eq!(report.len(), 1, "must stop after 1 pass instead of wrapping");
+        let cset: HashSet<&String> = calib.iter().collect();
+        let rset: HashSet<&String> = report.iter().collect();
+        assert_eq!(cset.len(), calib.len(), "duplicate inside calib");
+        assert_eq!(rset.len(), report.len(), "duplicate inside report");
+        assert!(cset.is_disjoint(&rset), "calibration and report sets leaked into each other");
+        Ok(())
     }
 
     #[test]

@@ -389,19 +389,25 @@ pub fn layer_norm(x: &[f32], g: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
-/// Step flags from the stream state before reading the target byte.
-pub fn step_flags(m: &Memory) -> i32 {
+/// Step flags from the stream state before reading the target byte (using `prev` as the
+/// incoming byte to the cortex).
+pub fn step_flags_for(m: &Memory, prev: u8) -> i32 {
     let mut f = FLAG_VALID;
-    if m.prev_byte == END_OF_SAMPLE {
+    if prev == END_OF_SAMPLE {
         f |= FLAG_RESET;
     }
-    if m.in_prompt_segment {
+    if m.in_prompt_content() {
         f |= FLAG_PROMPT;
     }
     if m.in_response_segment {
         f |= FLAG_RESP;
     }
     f
+}
+
+/// Step flags from the stream state before reading the target byte.
+pub fn step_flags(m: &Memory) -> i32 {
+    step_flags_for(m, m.prev_byte)
 }
 
 /// Removes the 24 and 48-byte contexts from `scores` (table dropout while training): their

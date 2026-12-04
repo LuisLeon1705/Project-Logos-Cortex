@@ -7,7 +7,7 @@
 //! answers, templates, or intent classifiers anywhere in this module.
 
 use crate::context_tables::{ContextTables, TableLog};
-use crate::datasets::{HoldoutScan, Reserva, SampleSource};
+use crate::datasets::{Reserva, SampleSource, collect_holdout_split};
 use crate::cortex::{Cortex, CortexState};
 use crate::memory::{BYTE_VOCAB, END_OF_SAMPLE, HISTORY_LEN, Memory};
 use anyhow::Result;
@@ -469,8 +469,12 @@ impl LogosTrainer {
                             .expect("no se pudo crear un hilo lector")
                     })
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
-            });
+                handles
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, h)| h.join().map_err(|_| anyhow::anyhow!("el hilo lector {} terminó con pánico", k + 1)))
+                    .collect::<Result<Vec<u64>>>()
+            })?;
             session_bytes += processed.iter().sum::<u64>();
 
             // 3. Merge what they learned and give everyone the merged brain. The table logs
@@ -612,30 +616,12 @@ impl LogosTrainer {
         let n_cfg = cfg_names.len();
 
         // Collect held-out samples: even ones calibrate the temperature, odd ones are reported.
+        // Stops after at most one full pass so small datasets never wrap around and leak.
         let mut calib: Vec<Vec<String>> = Vec::new();
         let mut report: Vec<Vec<String>> = Vec::new();
         for ws in sources.iter_mut() {
-            let (mut c, mut r) = (Vec::new(), Vec::new());
-            let mut scanned = 0u64;
-            let mut scan = HoldoutScan::new(self.reserva);
-            let scan_limit = scan.scan_limit(samples_per_source);
-            while r.len() < samples_per_source && scanned < scan_limit {
-                let (ord, sample) = ws.source.next_sample()?;
-                scanned += 1;
-                if ord == 0 && scanned > 1 && !scan.is_current() {
-                    break; // a whole pass (the usual split keeps its old behaviour: small
-                           // datasets repeat their held-out samples, as in every earlier figure)
-                }
-                if !scan.held(ord, &sample) {
-                    continue;
-                }
-                if c.len() <= r.len() {
-                    c.push(sample);
-                } else {
-                    r.push(sample);
-                }
-            }
-            if !scan.is_current() {
+            let (c, r, scanned) = collect_holdout_split(&mut ws.source, self.reserva, samples_per_source)?;
+            if self.reserva != Reserva::Actual {
                 println!("  [{:?}] {}: {} muestras para calibrar y {} para medir ({} leídas)", self.reserva, ws.source.name, c.len(), r.len(), scanned);
             }
             calib.push(c);
@@ -856,7 +842,9 @@ impl LogosTrainer {
                         let mut cx = cx;
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
                         let o = self.guide_opts;
-                        let mut uncond = guidance_side(&mem, self.cortex.as_ref(), o.alpha);
+                        // Contrastive guidance applies only to the greedy guided row (factor == 0.0);
+                        // the temperature sampling row stays unguided as its label states.
+                        let mut uncond = if factor == 0.0 { guidance_side(&mem, self.cortex.as_ref(), o.alpha) } else { None };
                         let guide = uncond.as_mut().map(|(m, s)| Guide { alpha: o.alpha, mem: m, st: s, tail: o.tail, rerank: o.rerank, inhibit: o.inhibit, plaus: o.plaus });
                         let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
                         (b, r)
@@ -1065,10 +1053,11 @@ impl LogosTrainer {
         self.generate(None, max_len, true)
     }
 
-    /// Interactive REPL.
-    pub fn run_chat(&mut self, max_len: usize, show_details: bool) -> Result<()> {
+    /// Interactive REPL. When `run_rust` is true (`--ejecutar-rust`), compiles and runs fenced
+    /// Rust blocks with `fn main` found in generated replies.
+    pub fn run_chat(&mut self, max_len: usize, show_details: bool, run_rust: bool) -> Result<()> {
         println!("==========================================================================================");
-        println!("  PROJECT-LOGOS :: CHAT (bytes aprendidos: {})", self.memory.total_steps_trained);
+        println!("  LOGOS-CORTEX :: CHAT (bytes aprendidos: {})", self.memory.total_steps_trained);
         println!("  Escribe una pregunta. '/continuar <texto>' continúa un texto sin formato pregunta/respuesta.");
         println!("  'salir' para terminar. Cada respuesta se genera byte a byte desde lo aprendido.");
         println!("==========================================================================================\n");
@@ -1095,7 +1084,9 @@ impl LogosTrainer {
             }
             let response = self.answer(trimmed, max_len, show_details)?;
             println!("logos> {}\n", response);
-            compile_rust_block_if_present(&response);
+            if run_rust {
+                compile_rust_block_if_present(&response);
+            }
         }
         Ok(())
     }
@@ -1247,11 +1238,14 @@ pub const GUIDE_PLAUSIBILITY: f32 = 0.05;
 
 /// Contrastive combination `(1 + a) * lc - a * lu` with the adaptive plausibility constraint of
 /// contrastive decoding (Li et al. 2023): it is applied only to the bytes whose probability with
-/// the question is at least `plaus` times the best one. The others (the tail: rare UTF-8 lead
-/// bytes, symbols) would otherwise win on a huge ratio between two tiny probabilities; they
-/// keep their order but are placed below every plausible byte. `plaus` 0 = no constraint.
+/// the question is at least `plaus` times the best one. Bytes below the threshold are masked to
+/// `-inf` so they cannot beat plausible candidates or steal probability mass under softmax /
+/// sampling. When `a <= 0.0`, `lc` is returned untouched. `plaus <= 0.0` disables masking.
 pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, plaus: f32) -> [f32; BYTE_VOCAB] {
-    let mut pot = [0.0f32; BYTE_VOCAB];
+    if a <= 0.0 {
+        return *lc;
+    }
+    let mut pot = [f32::NEG_INFINITY; BYTE_VOCAB];
     if plaus <= 0.0 {
         for b in 0..BYTE_VOCAB {
             pot[b] = (1.0 + a) * lc[b] - a * lu[b];
@@ -1259,16 +1253,9 @@ pub(crate) fn contrast(lc: &[f32; BYTE_VOCAB], lu: &[f32; BYTE_VOCAB], a: f32, p
         return pot;
     }
     let thr = lc.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) + plaus.ln();
-    let mut floor = f32::INFINITY;
     for b in 0..BYTE_VOCAB {
         if lc[b] >= thr {
             pot[b] = (1.0 + a) * lc[b] - a * lu[b];
-            floor = floor.min(pot[b]);
-        }
-    }
-    for b in 0..BYTE_VOCAB {
-        if lc[b] < thr {
-            pot[b] = floor + (lc[b] - thr);
         }
     }
     pot
@@ -1336,13 +1323,13 @@ fn rollout_word(
         gh.copy_within(1..HISTORY_LEN, 0);
         gh[HISTORY_LEN - 1] = b;
         let pot = guided_potentials(c, mem, &mut st2, &h, g.mem, &mut gst2, &gh, g.alpha, g.tail, g.plaus, feat, logp);
-        let m = pot.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
-        let z: f32 = pot.iter().map(|&v| (v - m).exp()).sum();
+        let m = pot.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        let z: f32 = pot.iter().filter(|v| v.is_finite()).map(|&v| (v - m).exp()).sum();
         let mut next = b' ';
         let mut best = f32::NEG_INFINITY;
         for (k, &v) in pot.iter().enumerate() {
             let cand = k as u8;
-            if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+            if !v.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
                 continue;
             }
             if v > best {
@@ -1350,7 +1337,9 @@ fn rollout_word(
                 next = cand;
             }
         }
-        lp_sum += best - m - z.ln();
+        if best.is_finite() && z > 0.0 {
+            lp_sum += best - m - z.ln();
+        }
         n += 1;
         if !is_word_byte(next) {
             break;
@@ -1387,16 +1376,7 @@ pub(crate) fn cortex_potentials(c: &Cortex, mem: &Memory, st: &mut CortexState, 
     crate::cortex::table_features(&scores, mem, feat);
     crate::cortex::table_logp(&scores, logp);
     let prev = history[HISTORY_LEN - 1];
-    let mut flags = crate::cortex::FLAG_VALID;
-    if prev == END_OF_SAMPLE {
-        flags |= crate::cortex::FLAG_RESET;
-    }
-    if mem.in_prompt_segment {
-        flags |= crate::cortex::FLAG_PROMPT;
-    }
-    if mem.in_response_segment {
-        flags |= crate::cortex::FLAG_RESP;
-    }
+    let flags = crate::cortex::step_flags_for(mem, prev);
     c.step(st, prev, feat, logp, flags)
 }
 
@@ -1444,7 +1424,7 @@ pub(crate) fn generate_answer_rule(
     let mut cur_word: Vec<u8> = Vec::new();
 
     for step in 0..max_len {
-        let potentials = match cx.as_mut() {
+        let raw_potentials = match cx.as_mut() {
             Some((c, st)) => cortex_potentials(c, mem, st, &probe_history, &mut feat, &mut logp),
             None => mem.predict(&probe_history),
         };
@@ -1454,24 +1434,40 @@ pub(crate) fn generate_answer_rule(
         let potentials = match (guide.as_mut(), cx.as_ref()) {
             (Some(g), Some((c, _))) if g.alpha > 0.0 && mem.in_response_segment => {
                 let lu = cortex_potentials(c, g.mem, g.st, &guide_history, &mut feat, &mut logp);
-                contrast(&potentials, &lu, g.alpha * word_decay(&probe_history, g.tail), g.plaus)
+                contrast(&raw_potentials, &lu, g.alpha * word_decay(&probe_history, g.tail), g.plaus)
             }
-            _ => potentials,
+            _ => raw_potentials,
         };
         let dodeca_bucket = crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
+        // Finite-only softmax stats: implausible bytes masked to -inf contribute 0 probability
+        // and never distort z, p_end or mean_p.
+        let mut max_p = f32::NEG_INFINITY;
+        let mut sum_p = 0.0f32;
+        let mut cnt_p = 0usize;
+        for &v in potentials.iter() {
+            if v.is_finite() {
+                max_p = max_p.max(v);
+                sum_p += v;
+                cnt_p += 1;
+            }
+        }
         {
-            let m = potentials.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
-            let z: f32 = potentials.iter().map(|&v| (v - m).exp()).sum();
-            p_end = (potentials[END_OF_SAMPLE as usize] - m).exp() / z;
+            let z: f32 = potentials.iter().filter(|v| v.is_finite()).map(|&v| (v - max_p).exp()).sum();
+            let end_v = potentials[END_OF_SAMPLE as usize];
+            p_end = if end_v.is_finite() && z > 0.0 {
+                (end_v - max_p).exp() / z
+            } else {
+                0.0
+            };
         }
         let end_allowed = out_bytes.len() >= rule.min_len && p_end >= rule.min_prob;
 
-        // Anti-loop penalty, relative to the scale of the potentials: half the gap between the
-        // best and the mean candidate, once per earlier time this byte followed the same
-        // 12-byte context.
-        let max_p = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-        let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
-        let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
+        // Anti-loop penalty, relative to the scale of the finite potentials: half the gap
+        // between the best and the mean finite candidate, once per earlier time this byte
+        // followed the same 12-byte context. Masked (-inf) bytes are skipped so they can never
+        // beat a valid plausible candidate even after penalties.
+        let mean_p = if cnt_p > 0 { sum_p / cnt_p as f32 } else { 0.0 };
+        let repeat_penalty = if cnt_p > 1 { 0.5 * (max_p - mean_p).max(1e-3) } else { 0.0 };
 
         let mut best_b = b' ';
         let mut best_score = f32::NEG_INFINITY;
@@ -1479,7 +1475,7 @@ pub(crate) fn generate_answer_rule(
             let cand = b as u8;
             waves[b] = f32::NEG_INFINITY;
             // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
-            if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+            if !base_p.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
                 continue;
             }
             if cand == END_OF_SAMPLE && !end_allowed {
@@ -1497,6 +1493,24 @@ pub(crate) fn generate_answer_rule(
             if wave > best_score {
                 best_score = wave;
                 best_b = cand;
+            }
+        }
+        // Fallback if all plausible bytes were disallowed control characters (or masked END_OF_SAMPLE):
+        // pick among allowed candidates from the unmasked raw potentials.
+        if !best_score.is_finite() {
+            for (b, &base_p) in raw_potentials.iter().enumerate() {
+                let cand = b as u8;
+                if !base_p.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
+                    continue;
+                }
+                if cand == END_OF_SAMPLE && !end_allowed {
+                    continue;
+                }
+                waves[b] = base_p;
+                if base_p > best_score {
+                    best_score = base_p;
+                    best_b = cand;
+                }
             }
         }
 
@@ -1761,7 +1775,9 @@ pub fn compile_rust_block_if_present(response: &str) {
             let first = err.lines().find(|l| l.contains("error")).unwrap_or("error");
             println!("  [rustc] el bloque Rust generado no compila: {}", first.trim());
         }
-        Err(_) => {}
+        Err(e) => {
+            eprintln!("  [rustc] no se pudo invocar rustc: {}", e);
+        }
     }
 }
 
@@ -1912,5 +1928,65 @@ impl GenAcc {
             let repeated = trigrams.iter().filter(|t| !seen.insert(**t)).count();
             self.rep_sum += repeated as f64 / trigrams.len() as f64;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_alpha_zero_returns_lc_untouched() {
+        let mut lc = [-8.0f32; BYTE_VOCAB];
+        let mut lu = [-1.0f32; BYTE_VOCAB];
+        lc[b'a' as usize] = 0.0;
+        lc[b'e' as usize] = -3.1; // below ln(0.05) = -2.996
+        lu[b'e' as usize] = -15.0;
+        assert_eq!(contrast(&lc, &lu, 0.0, GUIDE_PLAUSIBILITY), lc);
+        assert_eq!(contrast(&lc, &lu, -1.0, GUIDE_PLAUSIBILITY), lc);
+    }
+
+    #[test]
+    fn contrast_plausibility_masks_implausible_bytes_to_neg_inf_and_zero_prob() {
+        let mut lc = [-3.5f32; BYTE_VOCAB]; // exp(-3.5) ~= 0.030 < 0.05
+        let mut lu = [0.0f32; BYTE_VOCAB];
+        lc[b'a' as usize] = 0.0;  // plausible (ratio 1.0)
+        lc[b'e' as usize] = -1.5; // plausible (ratio 0.223 >= 0.05)
+        // Make an implausible byte look hugely boosted without the plausibility mask.
+        lu[b'z' as usize] = -25.0;
+        lu[b'a' as usize] = -0.2;
+        lu[b'e' as usize] = -1.0;
+
+        let pot = contrast(&lc, &lu, 2.0, GUIDE_PLAUSIBILITY);
+        assert!(pot[b'a' as usize].is_finite());
+        assert!(pot[b'e' as usize].is_finite());
+        for b in 0..BYTE_VOCAB {
+            if b != b'a' as usize && b != b'e' as usize {
+                assert_eq!(
+                    pot[b],
+                    f32::NEG_INFINITY,
+                    "implausible byte {} must be masked to -inf",
+                    b
+                );
+            }
+        }
+        // Under sampling across 1000 uniform quantiles, masked bytes have exact probability 0.
+        let max_p = pot[b'a' as usize].max(pot[b'e' as usize]);
+        for k in 0..1000 {
+            let u = (k as f64 + 0.5) / 1000.0;
+            let drawn = sample_from_waves(&pot, max_p, 1.0, u);
+            assert!(
+                drawn == b'a' || drawn == b'e',
+                "masked implausible byte {} was sampled at u={}",
+                drawn,
+                u
+            );
+        }
+        // Even with heavy repeat penalties on plausible bytes, no masked byte can beat them.
+        let mut penalized = pot;
+        penalized[b'a' as usize] -= 1000.0;
+        penalized[b'e' as usize] -= 1000.0;
+        let winner = argmax(&penalized);
+        assert!(winner == b'a' || winner == b'e');
     }
 }

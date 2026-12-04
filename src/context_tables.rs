@@ -409,48 +409,100 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
     pub fn update(&mut self, key: u64, byte: u8, amount: f32) {
         let units = (amount.abs() * COUNT_UNIT).round().clamp(1.0, u16::MAX as f32) as u16;
         let (set, tag) = self.locate(key);
-        if let Some(slot) = self.sets[set].ways.iter_mut().find(|s| s.tag == tag) {
+        if let Some(idx) = self.sets[set].ways.iter().position(|s| s.tag == tag) {
             if amount >= 0.0 {
-                slot.add(byte, units);
+                self.sketch_touch(set, tag);
+                self.sets[set].ways[idx].add(byte, units);
             } else {
-                slot.sub(byte, units);
+                self.sets[set].ways[idx].sub(byte, units);
             }
             return;
         }
         if amount < 0.0 {
             return;
         }
-        // New context: admit it into a free slot, or in place of the weakest slot if it has
-        // been seen more often than that slot holds.
-        let seen = self.sketch_touch(key);
-        let ways = &mut self.sets[set].ways;
-        let target = match ways.iter().position(|s| s.tag == 0) {
+        // New context: admit into a free slot, or compare candidate vs. weakest resident in
+        // the SAME aged TinyLFU sketch domain (`(set, tag)` fingerprints).
+        let (prev_seen, seen) = self.sketch_touch(set, tag);
+        let free = self.sets[set].ways.iter().position(|s| s.tag == 0);
+        let target = match free {
             Some(i) => i,
             None => {
-                let (i, weakest) = ways
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.total())
-                    .expect("a set has at least one way");
-                if seen as f32 <= weakest.total() as f32 / COUNT_UNIT {
+                let mut best_i = 0usize;
+                let mut best_est = self.sketch_estimate(set, self.sets[set].ways[0].tag);
+                let mut best_tot = self.sets[set].ways[0].total();
+                for i in 1..W {
+                    let s = &self.sets[set].ways[i];
+                    let est = self.sketch_estimate(set, s.tag);
+                    let tot = s.total();
+                    if est < best_est || (est == best_est && tot < best_tot) {
+                        best_i = i;
+                        best_est = est;
+                        best_tot = tot;
+                    }
+                }
+                if seen > best_est {
+                    self.evictions += 1;
+                    best_i
+                } else if prev_seen == SKETCH_MAX && best_est == SKETCH_MAX {
+                    // Both candidate and victim saturated the 4-bit counter: age the victim
+                    // in buckets not shared with the candidate so cold saturated entries cannot
+                    // freeze the set permanently.
+                    let victim_tag = self.sets[set].ways[best_i].tag;
+                    if self.sketch_decay_against(set, victim_tag, tag) {
+                        self.refusals += 1;
+                        return;
+                    }
+                    self.evictions += 1;
+                    best_i
+                } else {
                     self.refusals += 1;
                     return;
                 }
-                self.evictions += 1;
-                i
             }
         };
-        let slot = &mut ways[target];
+        let slot = &mut self.sets[set].ways[target];
         *slot = Slot::EMPTY;
         slot.tag = tag;
         slot.add(byte, units);
     }
 
-    /// Counts one more sighting of `key` in the admission counters and returns the estimate.
-    fn sketch_touch(&mut self, key: u64) -> u8 {
-        let h = mix64(key ^ 0x2545_F491_4F6C_DD1D);
-        let i1 = (h as usize) & self.sketch_mask;
-        let i2 = ((h >> 32) as usize) & self.sketch_mask;
+    /// Two hash positions of `(set, tag)` in the TinyLFU admission sketch. Keying by
+    /// `(set, tag)` lets us estimate both candidate and resident victims in the same aged domain.
+    #[inline]
+    fn sketch_indices(&self, set: usize, tag: u16) -> (usize, usize) {
+        let id = ((set as u64) << 16) | (tag as u64);
+        let h = mix64(id ^ 0x2545_F491_4F6C_DD1D);
+        ((h as usize) & self.sketch_mask, ((h >> 32) as usize) & self.sketch_mask)
+    }
+
+    #[inline]
+    fn sketch_estimate(&self, set: usize, tag: u16) -> u8 {
+        let (i1, i2) = self.sketch_indices(set, tag);
+        self.sketch[i1].min(self.sketch[i2])
+    }
+
+    /// Decrements a saturated victim's sketch counters in buckets not shared with `cand_tag`.
+    /// Returns `true` if at least one bucket was decremented, `false` if both buckets collided.
+    fn sketch_decay_against(&mut self, set: usize, victim_tag: u16, cand_tag: u16) -> bool {
+        let (v1, v2) = self.sketch_indices(set, victim_tag);
+        let (c1, c2) = self.sketch_indices(set, cand_tag);
+        let mut decayed = false;
+        if v1 != c1 && v1 != c2 && self.sketch[v1] > 0 {
+            self.sketch[v1] -= 1;
+            decayed = true;
+        }
+        if v2 != v1 && v2 != c1 && v2 != c2 && self.sketch[v2] > 0 {
+            self.sketch[v2] -= 1;
+            decayed = true;
+        }
+        decayed
+    }
+
+    /// Counts one more sighting of `(set, tag)` in the admission counters and returns
+    /// `(estimate_before, estimate_after)` in the post-aging epoch.
+    fn sketch_touch(&mut self, set: usize, tag: u16) -> (u8, u8) {
+        let (i1, i2) = self.sketch_indices(set, tag);
         let m = self.sketch[i1].min(self.sketch[i2]);
         if m < SKETCH_MAX {
             if self.sketch[i1] == m {
@@ -460,12 +512,16 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
                 self.sketch[i2] += 1;
             }
         }
+        let mut prev = m;
+        let mut after = (m + 1).min(SKETCH_MAX);
         self.sketch_adds += 1;
         if self.sketch_adds >= 10 * self.sketch.len() as u64 {
             self.sketch.iter_mut().for_each(|c| *c >>= 1);
             self.sketch_adds = 0;
+            after = self.sketch[i1].min(self.sketch[i2]);
+            prev = after;
         }
-        (m + 1).min(SKETCH_MAX)
+        (prev, after)
     }
 
     /// `(slots in use, total slots)`.
@@ -805,6 +861,41 @@ mod tests {
             t.update(newcomer, b'z', 1.0);
         }
         assert!(t.find(newcomer).is_some());
+    }
+
+    #[test]
+    fn admission_does_not_freeze_after_saturation() {
+        // One set with 4 ways: saturate all 4 slots well past SKETCH_MAX (15), so the old
+        // `seen <= weakest.total() / COUNT_UNIT` rule would have frozen the set permanently.
+        let mut t = SparseTable::<4, 0, 4>::with_geometry(1, 1 << 12);
+        let residents: Vec<u64> = (0..4u64).map(|i| mix64(100 + i)).collect();
+        for &k in &residents {
+            for _ in 0..30 {
+                t.update(k, b'a', 1.0);
+            }
+        }
+        // A flood of 60 distinct singletons must still be rejected (no thrashing).
+        for i in 0..60u64 {
+            t.update(mix64(20_000 + i), b'b', 1.0);
+        }
+        assert_eq!(t.evictions, 0, "singletons must not evict saturated residents");
+        for &k in &residents {
+            assert!(t.find(k).is_some());
+        }
+        // Now push >50 new repeated entries (and a hot newcomer) into the saturated set:
+        // residents are cold, so admission must unfreeze and admit hot newcomers.
+        for i in 0..55u64 {
+            let k = mix64(50_000 + i);
+            for _ in 0..18 {
+                t.update(k, b'c', 1.0);
+            }
+        }
+        let hot = mix64(999_999);
+        for _ in 0..25 {
+            t.update(hot, b'z', 1.0);
+        }
+        assert!(t.evictions > 0, "saturated set stayed permanently frozen");
+        assert!(t.find(hot).is_some(), "hot newcomer was not admitted into saturated set");
     }
 
     #[test]

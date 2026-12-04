@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 rayon = "1.10"
-crossbeam = "0.8"
 hf-hub = { version = "0.4", default-features = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

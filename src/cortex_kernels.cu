@@ -290,13 +290,15 @@ extern "C" __global__ void sumsq(const float* x, long n, double* out) {
 }
 
 // AdamW with global-norm clipping (the norm comes from `sumsq`); weight decay only on the
-// first decay_len parameters (the matrices).
+// first decay_len parameters (the matrices). Skips the step if the norm is NaN/Inf.
 extern "C" __global__ void adamw(float* p, const float* g, float* m, float* v, const double* sq, long n, long decay_len,
                                  float lr, float b1, float b2, float eps, float wd, float bc1, float bc2, float clip) {
     float norm = (float)sqrt(sq[0]);
+    if (!isfinite(norm)) return;
     float scale = norm > clip ? clip / (norm + 1e-6f) : 1.0f;
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
         float gr = g[i] * scale;
+        if (!isfinite(gr)) continue;
         float mi = b1 * m[i] + (1.0f - b1) * gr;
         float vi = b2 * v[i] + (1.0f - b2) * gr * gr;
         m[i] = mi;
