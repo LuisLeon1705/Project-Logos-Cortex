@@ -35,8 +35,9 @@ pub struct CortexOptions {
     pub hyper: Hyper,
     /// Probability of hiding the 24 and 48-byte contexts from the cortex at a step.
     pub table_dropout: f32,
-    /// Linear warm-up of the learning rate, in optimizer steps.
-    pub warmup: u64,
+    /// Linear warm-up of the learning rate, in optimizer steps (`None` = scaled with width `d`:
+    /// `200 * (d / 512)` so 512→200, 1024→400, 1280→500, 1536→600).
+    pub warmup: Option<u64>,
     pub seed: u64,
     pub tf32: bool,
     /// Loss weight of the first `answer_span` bytes of every answer (`--peso-respuesta`).
@@ -59,7 +60,7 @@ impl Default for CortexOptions {
             dim: Dims::DEFAULT.d,
             hyper: Hyper::default(),
             table_dropout: 0.15,
-            warmup: 200,
+            warmup: None,
             seed: 1,
             tf32: true,
             q_layers: 1,
@@ -67,6 +68,16 @@ impl Default for CortexOptions {
             answer_span: 64,
             prompt_weight: 0.25,
         }
+    }
+}
+
+impl CortexOptions {
+    /// Effective AdamW warm-up steps: explicit `--warmup` if given, otherwise scaled linearly
+    /// with hidden width `d` (`200` at `d=512`, `400` at `d=1024`, `500` at `d=1280`, `600` at `d=1536`).
+    pub fn effective_warmup(&self, dims: Dims) -> u64 {
+        self.warmup
+            .unwrap_or_else(|| ((200u64 * dims.d as u64) / 512).max(200))
+            .max(1)
     }
 }
 
@@ -226,6 +237,7 @@ impl LogosTrainer {
         });
         let dims = cortex.dims();
         let feat_v3 = cortex.uses_feat_v3();
+        let eff_warmup = opts.effective_warmup(dims);
         let mut gpu = GpuCortex::new(&cortex, opts.streams, opts.micro, opts.window, opts.hyper, opts.tf32)?;
         let (cc_maj, cc_min) = gpu.compute_cap;
         let vram_gib = gpu.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -259,7 +271,7 @@ impl LogosTrainer {
             if opts.tf32 && cc_maj >= 8 { "TF32" } else { "FP32" }
         );
         println!(
-            "  {} parámetros | GPU sm_{}{} (VRAM est. {:.2} GiB, logp f16) | tablas {} | lr {} | aux {} | abandono {:.0}%",
+            "  {} parámetros | GPU sm_{}{} (VRAM est. {:.2} GiB, logp f16) | tablas {} | lr {} (warmup {}) | aux {} | abandono {:.0}%",
             self.cortex.as_ref().map_or(0, |c| c.layout.total),
             cc_maj,
             cc_min,
@@ -270,6 +282,7 @@ impl LogosTrainer {
                 "modo Córtex puro (0 MiB activas)".to_string()
             },
             opts.hyper.lr,
+            eff_warmup,
             opts.hyper.aux_weight,
             100.0 * opts.table_dropout
         );
@@ -369,7 +382,7 @@ impl LogosTrainer {
                         if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
                             continue;
                         }
-                        let warm = ((gpu.step_count + 1) as f32 / opts.warmup.max(1) as f32).min(1.0);
+                        let warm = ((gpu.step_count + 1) as f32 / eff_warmup as f32).min(1.0);
                         gpu.forward_backward(mb, &batch)?;
                         gpu.optimizer_step(base_lr * warm * decay)?;
                     }

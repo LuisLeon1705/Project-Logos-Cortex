@@ -96,7 +96,9 @@ OPCIONES
                             --tablas-mb N (presupuesto de RAM en MiB para las tablas de un cerebro
                             nuevo; 0 = modo Córtex puro, p. ej. 256 o 512 en Colab; omitido = 11.2 GiB),
                             --flujos N (512), --micro N (128 flujos por paso de
-                            AdamW), --ventana N (64 pasos de BPTT), --lr x (0.002), --aux x (peso
+                            AdamW), --ventana N (64 pasos de BPTT), --lr x (0.002), --warmup N
+                            (pasos de calentamiento lineal; por defecto escala con --dim: 200 en 512,
+                            400 en 1024, 500 en 1280), --aux x (peso
                             de la pérdida de la cabeza propia, 0), --abandono x (0.15: oculta las
                             tablas de 24/48 B), --sin-tf32 (GEMM en FP32), --q-capas N
                             (capas que reciben el vector de la pregunta, 1),
@@ -163,6 +165,7 @@ struct Cli {
     micro: Option<usize>,
     ventana: Option<usize>,
     lr: Option<f32>,
+    warmup: Option<u64>,
     aux: Option<f32>,
     abandono: Option<f32>,
     sin_tf32: bool,
@@ -232,6 +235,7 @@ fn parse_cli() -> Result<Cli> {
             "--micro" => cli.micro = Some(value(&mut i, a)?.parse().context("--micro")?),
             "--ventana" => cli.ventana = Some(value(&mut i, a)?.parse().context("--ventana")?),
             "--lr" => cli.lr = Some(value(&mut i, a)?.parse().context("--lr")?),
+            "--warmup" => cli.warmup = Some(value(&mut i, a)?.parse().context("--warmup")?),
             "--aux" => cli.aux = Some(value(&mut i, a)?.parse().context("--aux")?),
             "--abandono" => cli.abandono = Some(value(&mut i, a)?.parse().context("--abandono")?),
             "--sin-tf32" => cli.sin_tf32 = true,
@@ -427,8 +431,11 @@ fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
         );
     }
     if let Some(cx_path) = &cli.cortex_de {
-        let cx = Memory::read_cortex_from_checkpoint(cx_path)?
+        let mut cx = Memory::read_cortex_from_checkpoint(cx_path)?
             .with_context(|| format!("'{}' no contiene un bloque de Córtex", cx_path.display()))?;
+        if t.memory.tables_active {
+            cx.arch_flags &= !cortex::CRT3_FLAG_PURE_CORTEX;
+        }
         let d = cx.dims();
         println!(
             "[Córtex] Acoplado desde '{}' ({} capas x {}, {:.2}M parámetros, {})",
@@ -540,6 +547,9 @@ fn train_cortex(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: Tr
     }
     if let Some(v) = cli.lr {
         o.hyper.lr = v;
+    }
+    if let Some(v) = cli.warmup {
+        o.warmup = Some(v);
     }
     if let Some(v) = cli.aux {
         o.hyper.aux_weight = v;

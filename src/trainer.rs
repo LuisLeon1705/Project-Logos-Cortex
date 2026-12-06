@@ -766,31 +766,55 @@ impl LogosTrainer {
 
         println!("\n  ABLACIÓN (mismo cerebro; BPB total y en respuestas; Δ respecto a la primera fila)");
         println!(
-            "  {:<22} {:>7} {:>9} {:>9} {:>10} {:>9}",
-            "config", "temp", "BPB", "Δ", "BPB resp.", "Δ resp."
+            "  {:<22} {:>7} {:>9} {:>9} {:>10} {:>9} {:>8}",
+            "config", "temp", "BPB", "Δ", "BPB resp.", "Δ resp.", "argmax"
         );
         for (k, name) in cfg_names.iter().enumerate() {
             println!(
-                "  {:<22} {:>7.3} {:>9.3} {:>+9.3} {:>10.3} {:>+9.3}",
+                "  {:<22} {:>7.3} {:>9.3} {:>+9.3} {:>10.3} {:>+9.3} {:>7.1}%",
                 name,
                 temps[k],
                 grand.bpb(k),
                 grand.bpb(k) - grand.bpb(0),
                 grand.answer_bpb(k),
-                grand.answer_bpb(k) - grand.answer_bpb(0)
+                grand.answer_bpb(k) - grand.answer_bpb(0),
+                grand.pct(grand.argmax_hits[k])
             );
         }
         println!("  (Δ positivo = lo que se quitó sí aportaba; Δ ≈ 0 = no aporta.)");
-        let occ: Vec<String> = self
-            .memory
-            .tables()
-            .occupancy()
-            .iter()
-            .map(|(name, used, total, _, _)| {
-                format!("{} {:.1}% de {:.1} M", name, 100.0 * *used as f64 / *total as f64, *total as f64 / 1e6)
-            })
-            .collect();
-        println!("  Ocupación de las tablas dispersas: {}", occ.join(" | "));
+        if self.cortex.is_some() {
+            // Index 2 in `CORTEX_CONFIGS` is `"córtex: cabeza propia"`.
+            let own_idx = 2usize.min(n_cfg - 1);
+            if !self.memory.tables_active {
+                println!(
+                    "  [Modo Córtex puro (--tablas-mb 0)] Tablas inactivas: cabeza propia = {:.3} BPB total / {:.3} BPB resp. | argmax {:.1}%",
+                    grand.bpb(own_idx),
+                    grand.answer_bpb(own_idx),
+                    grand.pct(grand.argmax_hits[own_idx])
+                );
+            } else {
+                println!(
+                    "  Cabeza propia del Córtex (sin tablas): {:.3} BPB total / {:.3} BPB resp. | argmax {:.1}%",
+                    grand.bpb(own_idx),
+                    grand.answer_bpb(own_idx),
+                    grand.pct(grand.argmax_hits[own_idx])
+                );
+            }
+        }
+        if self.memory.tables_active {
+            let occ: Vec<String> = self
+                .memory
+                .tables()
+                .occupancy()
+                .iter()
+                .map(|(name, used, total, _, _)| {
+                    format!("{} {:.1}% de {:.1} M", name, 100.0 * *used as f64 / *total as f64, *total as f64 / 1e6)
+                })
+                .collect();
+            println!("  Ocupación de las tablas dispersas: {}", occ.join(" | "));
+        } else {
+            println!("  Ocupación de las tablas dispersas: inactivas (modo Córtex puro)");
+        }
         let names: Vec<String> = sources.iter().map(|ws| ws.source.name.clone()).collect();
         let end_n = grand.end_n.max(1) as f64;
         println!(
@@ -834,8 +858,16 @@ impl LogosTrainer {
         );
         let mut examples: Vec<String> = Vec::new();
         let mut per_dataset: Vec<String> = Vec::new();
+        let mut eval_rows: Vec<(f32, bool)> = Vec::with_capacity(3);
         for &factor in GEN_EVAL_FACTORS.iter() {
-            let label = if factor == 0.0 && self.guide_opts.alpha > 0.0 {
+            eval_rows.push((factor, false));
+            if factor == 0.0 && self.guide_opts.alpha > 0.0 {
+                eval_rows.push((0.0, true));
+            }
+        }
+        let primary_guided = self.guide_opts.alpha > 0.0;
+        for &(factor, use_guide) in &eval_rows {
+            let label = if factor == 0.0 && use_guide {
                 let o = self.guide_opts;
                 format!("voraz+guía {}{}{}{}{}", o.alpha, if o.tail { "" } else { " corta" }, if o.rerank >= 2 { format!(" rel{}", o.rerank) } else { String::new() }, if o.inhibit > 0.0 { format!(" inh{}", o.inhibit) } else { String::new() }, if o.plaus > 0.0 { format!(" pl{}", o.plaus) } else { String::new() })
             } else if factor == 0.0 {
@@ -863,9 +895,9 @@ impl LogosTrainer {
                         let mut cx = cx;
                         read_input_into(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), &format!("P: {} R: ", question));
                         let o = self.guide_opts;
-                        // Contrastive guidance applies only to the greedy guided row (factor == 0.0);
-                        // the temperature sampling row stays unguided as its label states.
-                        let mut uncond = if factor == 0.0 { guidance_side(&mem, self.cortex.as_ref(), o.alpha) } else { None };
+                        // Contrastive guidance applies only to the greedy guided row; both `voraz`
+                        // and temperature sampling rows stay strictly unguided.
+                        let mut uncond = if use_guide { guidance_side(&mem, self.cortex.as_ref(), o.alpha) } else { None };
                         let guide = uncond.as_mut().map(|(m, s)| Guide {
                             alpha: o.alpha,
                             mem: m,
@@ -892,7 +924,7 @@ impl LogosTrainer {
                         examples.push(format!("  [{}] {} | {}\n      → {}", label, names[si], q, short.replace('\n', " ")));
                     }
                 }
-                if factor == 0.0 && ds_n > 0 {
+                if factor == 0.0 && use_guide == primary_guided && ds_n > 0 {
                     per_dataset.push(format!("{} {:.0} % ({:.0} B)", names[si], 100.0 * ds_end as f64 / ds_n as f64, ds_len as f64 / ds_n as f64));
                 }
             }
@@ -988,10 +1020,14 @@ impl LogosTrainer {
                     let mix_short = Memory::mix_components(&scores, &w);
                     let (prev, flags) = crate::cortex::step_inputs_for(&scores, &mem, &mut feat, &mut logp, feat_v3);
                     let (full, own) = cx.step_full_with_scratch(&mut st, prev, &feat, &logp, flags, &mut scratch);
-                    let mut dropped = scores.clone();
-                    crate::cortex::drop_long_contexts(&mut dropped, in_answer);
-                    crate::cortex::step_inputs_for(&dropped, &mem, &mut feat, &mut logp, feat_v3);
-                    let (full_drop, _) = cx.step_full_with_scratch(&mut st_drop, prev, &feat, &logp, flags, &mut scratch);
+                    let full_drop = if mem.tables_active {
+                        let mut dropped = scores.clone();
+                        crate::cortex::drop_long_contexts(&mut dropped, in_answer);
+                        crate::cortex::step_inputs_for(&dropped, &mem, &mut feat, &mut logp, feat_v3);
+                        cx.step_full_with_scratch(&mut st_drop, prev, &feat, &logp, flags, &mut scratch).0
+                    } else {
+                        full
+                    };
                     out.push(EvalRecord { pots: vec![full, full_drop, own, mix, mix_short], target, in_answer, hits: scores.hits });
                     mem.read_byte(target);
                 }
