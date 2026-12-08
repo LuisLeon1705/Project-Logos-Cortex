@@ -100,9 +100,10 @@ pub struct LogosTrainer {
     pub ema_bits: f32,
     /// When `Some`, `step` accumulates per-phase timings.
     pub timing: Option<StepTiming>,
-    /// Generation temperature over the potentials: 0 = greedy (always the strongest byte).
-    pub sample_temperature: f32,
-    /// Seed of the deterministic sampler used when `sample_temperature` > 0.
+    /// Controlled sampling options (`--temp`/`--temperatura`, `--top-p`, `--min-p`).
+    /// `temperature <= 0.0` is greedy (always the strongest byte).
+    pub sample_opts: SampleOptions,
+    /// Seed of the deterministic sampler used when `sample_opts.temperature` > 0.
     pub seed: u64,
     /// The Latent Cortex, if this brain has one (trained with `entrenar --cortex`).
     pub cortex: Option<crate::cortex::Cortex>,
@@ -143,7 +144,7 @@ impl LogosTrainer {
             ema_accuracy: 0.10,
             ema_bits: 8.0,
             timing: None,
-            sample_temperature: 0.0,
+            sample_opts: SampleOptions::default(),
             seed: 1,
             cortex: None,
             cortex_state: None,
@@ -873,10 +874,25 @@ impl LogosTrainer {
             } else if factor == 0.0 {
                 "voraz".to_string()
             } else {
-                format!("muestreo T={:.2} (×{:.1})", factor * fitted_temp, factor)
+                let mut extra = String::new();
+                if self.sample_opts.top_p < 1.0 {
+                    extra.push_str(&format!(" top-p={:.2}", self.sample_opts.top_p));
+                }
+                if self.sample_opts.min_p > 0.0 {
+                    extra.push_str(&format!(" min-p={:.2}", self.sample_opts.min_p));
+                }
+                format!("muestreo T={:.2} (×{:.1}){}", factor * fitted_temp, factor, extra)
             };
             let mut acc = GenAcc::default();
-            let temperature = factor * fitted_temp;
+            let sample_opts = if factor == 0.0 {
+                SampleOptions::greedy()
+            } else {
+                SampleOptions {
+                    temperature: factor * fitted_temp,
+                    top_p: self.sample_opts.top_p,
+                    min_p: self.sample_opts.min_p,
+                }
+            };
             for (si, samples) in report.iter().enumerate() {
                 let qa: Vec<(String, &str)> = samples
                     .iter()
@@ -907,7 +923,7 @@ impl LogosTrainer {
                             inhibit: o.inhibit,
                             plaus: o.plaus,
                         });
-                        let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, temperature, self.seed, EndRule::default(), guide);
+                        let (b, r, _) = generate_answer_rule(&mut mem, cx.as_mut().map(|(c, s)| (*c, &mut **s)), gen_len, true, sample_opts, self.seed, EndRule::default(), guide);
                         (b, r)
                     })
                     .collect();
@@ -1103,7 +1119,7 @@ impl LogosTrainer {
             inhibit: o.inhibit,
             plaus: o.plaus,
         });
-        let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_temperature, self.seed, EndRule::default(), guide);
+        let (b, r, _) = generate_answer_rule(&mut self.memory, cx, max_len, stop_at_end, self.sample_opts, self.seed, EndRule::default(), guide);
         (b, r)
     }
 
@@ -1156,8 +1172,22 @@ impl LogosTrainer {
     /// Interactive REPL. When `run_rust` is true (`--ejecutar-rust`), compiles and runs fenced
     /// Rust blocks with `fn main` found in generated replies.
     pub fn run_chat(&mut self, max_len: usize, show_details: bool, run_rust: bool) -> Result<()> {
+        let mode_desc = if self.sample_opts.temperature > 0.0 {
+            format!(
+                "muestreo (temp={:.2}, top-p={:.2}, min-p={:.2})",
+                self.sample_opts.temperature, self.sample_opts.top_p, self.sample_opts.min_p
+            )
+        } else {
+            "voraz (temp=0)".to_string()
+        };
+        let guide_desc = if self.cortex.is_some() && self.guide_opts.alpha > 0.0 {
+            format!(" | guía α={} (plaus={})", self.guide_opts.alpha, self.guide_opts.plaus)
+        } else {
+            String::new()
+        };
         println!("==========================================================================================");
         println!("  LOGOS-CORTEX :: CHAT (bytes aprendidos: {})", self.memory.total_steps_trained);
+        println!("  Decodificación: {}{} | anti-bucles 1-4 B + 12 B", mode_desc, guide_desc);
         println!("  Escribe una pregunta. '/continuar <texto>' continúa un texto sin formato pregunta/respuesta.");
         println!("  'salir' para terminar. Cada respuesta se genera byte a byte desde lo aprendido.");
         println!("==========================================================================================\n");
@@ -1345,6 +1375,31 @@ pub(crate) struct Guide<'a> {
     pub(crate) plaus: f32,
 }
 
+/// Controlled sampling options when generating (`--temp` / `--temperatura`, `--top-p`, `--min-p`).
+/// `temperature <= 0.0` is greedy (always selects the highest-scoring allowed byte).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleOptions {
+    /// Softmax temperature over candidate waves: `0.0` = greedy, `> 0.0` = deterministic sampling.
+    pub temperature: f32,
+    /// Nucleus (top-p) probability mass cutoff in `(0.0, 1.0]`; `1.0` disables truncation.
+    pub top_p: f32,
+    /// Minimum probability relative to the top candidate in `[0.0, 1.0]`; `0.0` disables filtering.
+    pub min_p: f32,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        Self::greedy()
+    }
+}
+
+impl SampleOptions {
+    #[inline]
+    pub const fn greedy() -> Self {
+        Self { temperature: 0.0, top_p: 1.0, min_p: 0.0 }
+    }
+}
+
 /// Decoding options of the guidance (`--guia`, `--guia-cola`, `--releer`, `--inhibir`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GuideOptions {
@@ -1445,6 +1500,110 @@ pub(crate) fn repeat_penalty_scale(raw_potentials: &[f32; BYTE_VOCAB]) -> f32 {
 #[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b >= 0x80
+}
+
+/// Detects immediate short-burst repetitions of period 1 to 4 bytes at the tail of `out` if `cand`
+/// were appended, returning the burst excess count (`0` for normal text, `>= 1` for bursts).
+///
+/// Thresholds preserve normal Spanish/English/code sequences:
+/// - `END_OF_SAMPLE`, `' '`, `'\n'`, `'\t'` are exempt (never suppresses closure or indentation).
+/// - Period `1`: allows doubled letters (`"ll"`, `"rr"`, `"ee"`, `"oo"`), 3-byte punctuation
+///   (`"..."`, `"```"`, `"---"`), and up to 4 identical digits (`"10000"`), penalizing longer runs
+///   such as `"JJJ..."` or `"====..."`.
+/// - Periods `2..=4`: penalizes starting at the 3rd full consecutive copy of a `p`-byte motif
+///   (`"ababab"`, `"123123123"`, `"abcdabcdabcd"`), preserving natural words like `"banana"`.
+pub(crate) fn short_burst_repeats(out: &[u8], cand: u8) -> u32 {
+    if cand == END_OF_SAMPLE || cand == b' ' || cand == b'\n' || cand == b'\t' {
+        return 0;
+    }
+    let n = out.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut burst = 0u32;
+
+    // Period 1: trailing run of identical bytes.
+    if out[n - 1] == cand {
+        let run = out.iter().rev().take_while(|&&b| b == cand).count();
+        let limit = if cand.is_ascii_alphabetic() || cand >= 0x80 {
+            2 // 3rd consecutive identical letter/UTF-8 byte (e.g. "JJ" + 'J')
+        } else if cand.is_ascii_digit() {
+            4 // 5th consecutive identical digit (preserves "1000", "10000")
+        } else {
+            3 // 4th consecutive identical punctuation/symbol (preserves "...", "```", "---")
+        };
+        if run >= limit {
+            burst = burst.max((run - limit + 1) as u32);
+        }
+    }
+
+    // Periods 2..=4: 3rd full consecutive copy of a p-byte motif (matched >= 2 * p).
+    for p in 2..=4usize {
+        if n + 1 < 3 * p || out[n - p] != cand {
+            continue;
+        }
+        let mut matched = 1usize; // S[n] == S[n - p] already verified
+        let mut idx = n;
+        let max_scan = 6 * p;
+        while idx > p && out[idx - 1] == out[idx - 1 - p] {
+            matched += 1;
+            idx -= 1;
+            if matched >= max_scan {
+                break;
+            }
+        }
+        if matched >= 2 * p {
+            let excess = ((matched - 2 * p) / p + 1) as u32;
+            burst = burst.max(excess);
+        }
+    }
+
+    burst
+}
+
+/// Applies dodecagram and 1–4 byte short-burst repeat penalties onto `potentials` into `waves`.
+/// Returns `(best_byte, best_score, has_non_burst)` where `has_non_burst` is true if at least one
+/// finite allowed candidate is not a short-burst repetition.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_candidate_waves(
+    potentials: &[f32; BYTE_VOCAB],
+    out_bytes: &[u8],
+    recent_dodecagrams: &HashMap<(usize, u8), u32>,
+    dodeca_bucket: usize,
+    repeat_penalty: f32,
+    end_allowed: bool,
+    waves: &mut [f32; BYTE_VOCAB],
+) -> (u8, f32, bool) {
+    let mut best_b = b' ';
+    let mut best_score = f32::NEG_INFINITY;
+    let mut has_non_burst = false;
+    for (b, &base_p) in potentials.iter().enumerate() {
+        let cand = b as u8;
+        waves[b] = f32::NEG_INFINITY;
+        // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
+        if !base_p.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
+            continue;
+        }
+        if cand == END_OF_SAMPLE && !end_allowed {
+            continue;
+        }
+        let mut wave = base_p;
+        let mut burst = 0u32;
+        if cand != b' ' && cand != b'\n' && cand != END_OF_SAMPLE {
+            let repeats = recent_dodecagrams.get(&(dodeca_bucket, cand)).copied().unwrap_or(0);
+            burst = short_burst_repeats(out_bytes, cand);
+            wave -= repeat_penalty * (repeats as f32 + 2.0 * burst as f32);
+        }
+        if burst == 0 {
+            has_non_burst = true;
+        }
+        waves[b] = wave;
+        if wave > best_score {
+            best_score = wave;
+            best_b = cand;
+        }
+    }
+    (best_b, best_score, has_non_burst)
 }
 
 /// Guided potentials (no anti-loop penalty) for the rollouts of word reranking.
@@ -1595,7 +1754,7 @@ pub(crate) fn generate_answer_rule(
     mut cx: Option<(&Cortex, &mut CortexState)>,
     max_len: usize,
     stop_at_end: bool,
-    temperature: f32,
+    sample_opts: SampleOptions,
     seed: u64,
     rule: EndRule,
     mut guide: Option<Guide<'_>>,
@@ -1663,52 +1822,37 @@ pub(crate) fn generate_answer_rule(
         // overwhelm the anti-loop penalty under `plaus > 0`. Masked (-inf) bytes are still skipped.
         let repeat_penalty = (1.0 + effective_a) * repeat_penalty_scale(&raw_potentials);
 
-        let mut best_b = b' ';
-        let mut best_score = f32::NEG_INFINITY;
-        for (b, &base_p) in potentials.iter().enumerate() {
-            let cand = b as u8;
-            waves[b] = f32::NEG_INFINITY;
-            // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
-            if !base_p.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
-                continue;
-            }
-            if cand == END_OF_SAMPLE && !end_allowed {
-                continue;
-            }
-            let mut wave = base_p;
-            if cand != b' ' && cand != b'\n' {
-                let repeats = recent_dodecagrams.get(&(dodeca_bucket, cand)).copied().unwrap_or(0);
-                wave -= repeat_penalty * repeats as f32;
-            }
-            waves[b] = wave;
-            if wave > best_score {
-                best_score = wave;
-                best_b = cand;
-            }
-        }
-        // Fallback if all plausible bytes were disallowed control characters (or masked END_OF_SAMPLE):
-        // pick among allowed candidates from the unmasked raw potentials.
-        if !best_score.is_finite() {
-            for (b, &base_p) in raw_potentials.iter().enumerate() {
-                let cand = b as u8;
-                if !base_p.is_finite() || (cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE) {
-                    continue;
-                }
-                if cand == END_OF_SAMPLE && !end_allowed {
-                    continue;
-                }
-                waves[b] = base_p;
-                if base_p > best_score {
-                    best_score = base_p;
-                    best_b = cand;
-                }
-            }
+        let (mut best_b, mut best_score, has_non_burst) = score_candidate_waves(
+            &potentials,
+            &out_bytes,
+            &recent_dodecagrams,
+            dodeca_bucket,
+            repeat_penalty,
+            end_allowed,
+            &mut waves,
+        );
+        // Fallback if all plausible bytes were disallowed control characters (or masked END_OF_SAMPLE),
+        // or if the plausibility mask left only a 1-4 byte burst candidate trapped in a loop:
+        // widen to the unmasked raw potentials with the same anti-loop penalties.
+        if !best_score.is_finite() || (effective_a > 0.0 && !has_non_burst) {
+            let raw_penalty = repeat_penalty_scale(&raw_potentials);
+            let (fb_b, fb_score, _) = score_candidate_waves(
+                &raw_potentials,
+                &out_bytes,
+                &recent_dodecagrams,
+                dodeca_bucket,
+                raw_penalty,
+                end_allowed,
+                &mut waves,
+            );
+            best_b = fb_b;
+            best_score = fb_score;
         }
 
-        let mut chosen = if temperature > 0.0 {
+        let mut chosen = if sample_opts.temperature > 0.0 {
             let z = splitmix64(splitmix64(stream_hash ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seed);
             let u = (z >> 11) as f64 / (1u64 << 53) as f64;
-            sample_from_waves(&waves, best_score, temperature, u)
+            sample_from_waves_opts(&waves, best_score, sample_opts, u)
         } else {
             best_b
         };
@@ -1717,7 +1861,7 @@ pub(crate) fn generate_answer_rule(
         // bytes when they are close (or always, with inhibition of return) and keep the best.
         let at_word_start = !is_word_byte(probe_history[HISTORY_LEN - 1]);
         if let (Some((c, st)), Some(g), Some(sc)) = (cx.as_mut(), guide.as_mut(), scratch.as_mut()) {
-            if temperature <= 0.0 && g.rerank >= 2 && mem.in_response_segment && at_word_start && is_word_byte(chosen) {
+            if sample_opts.temperature <= 0.0 && g.rerank >= 2 && mem.in_response_segment && at_word_start && is_word_byte(chosen) {
                 let m = best_score;
                 let z: f32 = waves.iter().filter(|v| v.is_finite()).map(|&v| (v - m).exp()).sum();
                 let mut cands: Vec<(u8, f32)> = (0..BYTE_VOCAB)
@@ -2027,26 +2171,83 @@ pub(crate) fn protocol_marker_suffix_len(out: &[u8]) -> usize {
     0
 }
 
-/// Draws a byte with probability proportional to exp((wave - max) / temperature).
-fn sample_from_waves(waves: &[f32; BYTE_VOCAB], max: f32, temperature: f32, u: f64) -> u8 {
-    let mut weights = [0.0f64; BYTE_VOCAB];
+/// Draws a byte from `waves` using softmax at `opts.temperature`, optionally filtered by
+/// `opts.min_p` (relative to the highest probability candidate) and `opts.top_p` (nucleus
+/// cumulative mass), using the deterministic uniform quantile `u` in `[0, 1)`.
+pub(crate) fn sample_from_waves_opts(
+    waves: &[f32; BYTE_VOCAB],
+    max: f32,
+    opts: SampleOptions,
+    u: f64,
+) -> u8 {
+    let mut probs = [(0u8, 0.0f64); BYTE_VOCAB];
+    let mut n = 0usize;
     let mut total = 0.0f64;
-    for (w, &v) in weights.iter_mut().zip(waves.iter()) {
+    let inv_t = 1.0 / (opts.temperature as f64);
+    for (b, &v) in waves.iter().enumerate() {
         if v.is_finite() {
-            *w = (((v - max) / temperature) as f64).exp();
-            total += *w;
+            let w = ((v as f64 - max as f64) * inv_t).exp();
+            if w > 0.0 {
+                probs[n] = (b as u8, w);
+                n += 1;
+                total += w;
+            }
         }
     }
-    let mut target = u * total;
-    let mut last = 0u8;
-    for (b, &w) in weights.iter().enumerate() {
-        if w > 0.0 {
-            last = b as u8;
+    if n == 0 || total <= 0.0 {
+        return argmax(waves);
+    }
+
+    let use_min_p = opts.min_p > 0.0;
+    let use_top_p = opts.top_p > 0.0 && opts.top_p < 1.0;
+    if !use_min_p && !use_top_p {
+        let mut target = u * total;
+        let mut last = probs[0].0;
+        for &(b, w) in &probs[..n] {
+            last = b;
             if target < w {
-                return b as u8;
+                return b;
             }
             target -= w;
         }
+        return last;
+    }
+
+    probs[..n].sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut kept = n;
+    if use_min_p {
+        let threshold = probs[0].1 * (opts.min_p.clamp(0.0, 1.0) as f64);
+        kept = 1;
+        while kept < n && probs[kept].1 >= threshold {
+            kept += 1;
+        }
+    }
+
+    if use_top_p && kept > 1 {
+        let kept_total: f64 = probs[..kept].iter().map(|&(_, w)| w).sum();
+        let cutoff = (opts.top_p.clamp(0.0, 1.0) as f64) * kept_total;
+        let mut cum = 0.0f64;
+        let mut nuc = 0usize;
+        for &(_, w) in &probs[..kept] {
+            cum += w;
+            nuc += 1;
+            if cum >= cutoff {
+                break;
+            }
+        }
+        kept = nuc.max(1);
+    }
+
+    let kept_total: f64 = probs[..kept].iter().map(|&(_, w)| w).sum();
+    let mut target = u * kept_total;
+    let mut last = probs[0].0;
+    for &(b, w) in &probs[..kept] {
+        last = b;
+        if target < w {
+            return b;
+        }
+        target -= w;
     }
     last
 }
@@ -2182,9 +2383,10 @@ mod tests {
         }
         // Under sampling across 1000 uniform quantiles, masked bytes have exact probability 0.
         let max_p = pot[b'a' as usize].max(pot[b'e' as usize]);
+        let unit_temp = SampleOptions { temperature: 1.0, ..SampleOptions::default() };
         for k in 0..1000 {
             let u = (k as f64 + 0.5) / 1000.0;
-            let drawn = sample_from_waves(&pot, max_p, 1.0, u);
+            let drawn = sample_from_waves_opts(&pot, max_p, unit_temp, u);
             assert!(
                 drawn == b'a' || drawn == b'e',
                 "masked implausible byte {} was sampled at u={}",
@@ -2386,5 +2588,127 @@ mod tests {
             }
         }
         assert!(map.values().any(|&c| c > 1), "test must exercise repeated dodecagrams");
+    }
+
+    #[test]
+    fn short_burst_guard_suppresses_1_to_4_byte_loops_and_preserves_normal_text() {
+        // 1. Repetitive 1..=4 byte bursts are detected and escalate.
+        assert_eq!(short_burst_repeats(b"JJ", b'J'), 1);
+        assert_eq!(short_burst_repeats(b"JJJ", b'J'), 2);
+        assert_eq!(short_burst_repeats(b"===", b'='), 1);
+        assert_eq!(short_burst_repeats(b"0000", b'0'), 1);
+        assert_eq!(short_burst_repeats(b"ababa", b'b'), 1);
+        assert_eq!(short_burst_repeats(b"abababa", b'b'), 2);
+        assert_eq!(short_burst_repeats(b"a a a ", b'a'), 1);
+        assert_eq!(short_burst_repeats(b"12312312", b'3'), 1);
+        assert_eq!(short_burst_repeats(b"abcdabcdabc", b'd'), 1);
+        assert_eq!(short_burst_repeats(b"holaholahol", b'a'), 1);
+
+        // 2. Normal text (doubled letters, "banana", "10000", "...", "```", indentation, EOS) is untouched.
+        assert_eq!(short_burst_repeats(b"cal", b'l'), 0);
+        assert_eq!(short_burst_repeats(b"per", b'r'), 0);
+        assert_eq!(short_burst_repeats(b"banan", b'a'), 0);
+        assert_eq!(short_burst_repeats(b"100", b'0'), 0);
+        assert_eq!(short_burst_repeats(b"1000", b'0'), 0);
+        assert_eq!(short_burst_repeats(b"..", b'.'), 0);
+        assert_eq!(short_burst_repeats(b"``", b'`'), 0);
+        assert_eq!(short_burst_repeats(b"        ", b' '), 0);
+        assert_eq!(short_burst_repeats(b"\n\n\n\n", b'\n'), 0);
+        assert_eq!(short_burst_repeats(b"JJJJ", END_OF_SAMPLE), 0);
+
+        // Realistic Spanish/English/code sentence must incur zero burst penalty at every byte.
+        let sample = b"La calle del perro tiene 10000 bananas... ```rust\n    let foo = 100;\n```";
+        for i in 0..sample.len() {
+            assert_eq!(
+                short_burst_repeats(&sample[..i], sample[i]),
+                0,
+                "false positive at offset {i} ({:?})",
+                sample[i] as char
+            );
+        }
+
+        // 3. Wave scoring suppresses a dominant 'J' burst after "JJ" in favor of a clean byte,
+        //    and flags `has_non_burst = false` if a plausibility mask left only the burst byte.
+        let mut raw = [-10.0f32; BYTE_VOCAB];
+        raw[b'J' as usize] = 0.0;
+        raw[b'a' as usize] = -2.0;
+        raw[END_OF_SAMPLE as usize] = -3.0;
+        let penalty = repeat_penalty_scale(&raw);
+        let empty_map = HashMap::new();
+        let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+        let (winner, _, has_non_burst) =
+            score_candidate_waves(&raw, b"JJ", &empty_map, 0, penalty, true, &mut waves);
+        assert!(has_non_burst);
+        assert_eq!(winner, b'a', "short-burst guard must break 'JJJ' loop in favor of 'a'");
+        assert_eq!(waves[END_OF_SAMPLE as usize], raw[END_OF_SAMPLE as usize]);
+
+        // Trapped plausibility mask (only 'J' finite): `has_non_burst` is false so caller falls back.
+        let mut trapped = [f32::NEG_INFINITY; BYTE_VOCAB];
+        trapped[b'J' as usize] = -0.05;
+        let (_, _, trapped_non_burst) =
+            score_candidate_waves(&trapped, b"JJ", &empty_map, 0, penalty, true, &mut waves);
+        assert!(!trapped_non_burst, "trapped single-byte burst must signal fallback");
+    }
+
+    #[test]
+    fn controlled_sampling_top_p_min_p_and_guided_eos() {
+        // Softmax weights at T = 1.0: 'a' = 1.0, 'b' = 0.5, 'c' = 0.2, 'd' = 0.05 (total = 1.75).
+        // Normalized probs: 'a' = 0.5714, 'b' = 0.2857, 'c' = 0.1143, 'd' = 0.0286.
+        let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+        waves[b'a' as usize] = 0.0;
+        waves[b'b' as usize] = (0.5f32).ln();
+        waves[b'c' as usize] = (0.2f32).ln();
+        waves[b'd' as usize] = (0.05f32).ln();
+
+        // min_p = 0.25 keeps w >= 0.25 * 1.0 -> {'a', 'b'} only ('c'=0.2 and 'd'=0.05 dropped).
+        let min_p_opts = SampleOptions { temperature: 1.0, top_p: 1.0, min_p: 0.25 };
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for k in 0..1000 {
+            let u = (k as f64 + 0.5) / 1000.0;
+            let b = sample_from_waves_opts(&waves, 0.0, min_p_opts, u);
+            assert!(b == b'a' || b == b'b', "min_p=0.25 leaked tail byte {:?}", b as char);
+            saw_a |= b == b'a';
+            saw_b |= b == b'b';
+        }
+        assert!(saw_a && saw_b);
+
+        // top_p = 0.80: 'a' (0.571) < 0.80, 'a'+'b' (0.857) >= 0.80 -> nucleus is {'a', 'b'}.
+        let top_p_opts = SampleOptions { temperature: 1.0, top_p: 0.80, min_p: 0.0 };
+        for k in 0..1000 {
+            let u = (k as f64 + 0.5) / 1000.0;
+            let b = sample_from_waves_opts(&waves, 0.0, top_p_opts, u);
+            assert!(b == b'a' || b == b'b', "top_p=0.80 leaked byte {:?}", b as char);
+        }
+
+        // Tiny top_p = 0.01 always preserves at least the top-1 byte ('a').
+        let tiny_top_p = SampleOptions { temperature: 1.0, top_p: 0.01, min_p: 0.0 };
+        for k in 0..100 {
+            let u = (k as f64 + 0.5) / 100.0;
+            assert_eq!(sample_from_waves_opts(&waves, 0.0, tiny_top_p, u), b'a');
+        }
+
+        // Guidance + controlled sampling must preserve EOS (0x03) closure when conditional argmax is 0x03.
+        let end = END_OF_SAMPLE as usize;
+        let mut lc = [-10.0f32; BYTE_VOCAB];
+        let mut lu = [-10.0f32; BYTE_VOCAB];
+        lc[end] = 0.0;
+        lc[b'a' as usize] = -1.8;
+        lu[end] = -0.5;
+        lu[b'a' as usize] = -5.0;
+        let guided = contrast(&lc, &lu, 2.0, GUIDE_PLAUSIBILITY);
+        let max_g = guided[end].max(guided[b'a' as usize]);
+        let controlled = SampleOptions { temperature: 0.6, top_p: 0.8, min_p: 0.1 };
+        let mut eos_hits = 0usize;
+        for k in 0..1000 {
+            let u = (k as f64 + 0.5) / 1000.0;
+            if sample_from_waves_opts(&guided, max_g, controlled, u) == END_OF_SAMPLE {
+                eos_hits += 1;
+            }
+        }
+        assert!(
+            eos_hits > 900,
+            "guided controlled sampling must preserve strong EOS closure (got {eos_hits}/1000)"
+        );
     }
 }

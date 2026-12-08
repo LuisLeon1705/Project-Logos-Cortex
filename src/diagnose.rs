@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::cortex::{Cortex, CortexScratch, CortexState, K_TABLES, TABLE_NAMES};
 use crate::datasets::collect_holdout_split;
 use crate::memory::{BYTE_VOCAB, ComponentScores, END_OF_SAMPLE, Memory};
-use crate::trainer::{EndRule, GUIDE_PLAUSIBILITY, GenAcc, Guide, GuideDecay, LogosTrainer, StopReason, WeightedSource, generate_answer_rule, nll_at, read_input_into};
+use crate::trainer::{EndRule, GUIDE_PLAUSIBILITY, GenAcc, Guide, GuideDecay, LogosTrainer, SampleOptions, StopReason, WeightedSource, generate_answer_rule, nll_at, read_input_into};
 
 /// Answer stretches (bytes since ` R: `).
 const BUCKETS: [(usize, usize); 4] = [(0, 16), (16, 64), (64, 128), (128, usize::MAX)];
@@ -318,7 +318,7 @@ impl LogosTrainer {
                     let mut m = self.memory.clone();
                     let mut st = CortexState::new(cx.dims());
                     read_input_into(&mut m, Some((&cx, &mut st)), &format!("P: {} R: ", q));
-                    generate_answer_rule(&mut m, Some((&cx, &mut st)), 400, true, 0.0, self.seed, *rule, None)
+                    generate_answer_rule(&mut m, Some((&cx, &mut st)), 400, true, SampleOptions::greedy(), self.seed, *rule, None)
                 })
                 .collect();
             let mut acc = GenAcc::default();
@@ -382,7 +382,7 @@ impl LogosTrainer {
                         inhibit: 0.0,
                         plaus: GUIDE_PLAUSIBILITY,
                     });
-                    let (bytes, reason, _) = generate_answer_rule(&mut mc, Some((&cx, &mut sc)), 400, true, 0.0, self.seed, EndRule::default(), guide);
+                    let (bytes, reason, _) = generate_answer_rule(&mut mc, Some((&cx, &mut sc)), 400, true, SampleOptions::greedy(), self.seed, EndRule::default(), guide);
                     (bytes, reason)
                 })
                 .collect();

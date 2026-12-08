@@ -88,8 +88,12 @@ OPCIONES
                               cerebro entrenado con preguntas de P bytes y respuestas de R; antes de la
                               Fase 2, 600,2000) | --reserva-comun P,R (reservadas con ambos límites)
                               | --reserva-filtro P,R (las reservadas actuales que caben en P,R)
-  --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
-                            que 0 = elige al azar (determinista) según la probabilidad
+  --temp <x>, --temperatura <x>
+                            Al generar (chat, preguntar, continuar): 0 = voraz (por defecto);
+                            > 0 = muestreo determinista según la probabilidad
+  --top-p <p>               Muestreo núcleo en (0, 1] con --temp > 0 (por defecto 1.0 = apagado)
+  --min-p <p>               Umbral mínimo relativo al mejor byte en [0, 1] con --temp > 0
+                            (por defecto 0.0 = apagado; p. ej. 0.05)
   --cortex                  Entrena el Córtex Latente en la GPU (binario con la feature gpu) junto
                             con las tablas: --capas N (capas GRU, 3 por defecto; p. ej. 4-6 en CRT3),
                             --dim N (dimensión oculta, 512 por defecto; p. ej. 1024-1536 en CRT3),
@@ -122,6 +126,7 @@ EJEMPLOS
   logos entrenar --minutos 60
   logos entrenar --solo alpaca-es --bytes 2000000
   logos preguntar "¿Qué es la fotosíntesis?" --detalles
+  logos chat --cerebro checkpoints/logos_crt3_26m_final.bin --temp 0.6 --min-p 0.05 --top-p 0.9
   logos continuar "Once upon a time" --largo 300
 "#;
 
@@ -146,6 +151,8 @@ struct Cli {
     mezcla: Option<memory::MixerMode>,
     mezcla_lr: Option<f32>,
     temperatura: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
     apagar: Vec<String>,
     largo: Option<usize>,
     guia: Option<f32>,
@@ -222,7 +229,9 @@ fn parse_cli() -> Result<Cli> {
                 );
             }
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
-            "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
+            "--temperatura" | "--temp" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temp")?),
+            "--top-p" => cli.top_p = Some(value(&mut i, a)?.parse().context("--top-p")?),
+            "--min-p" => cli.min_p = Some(value(&mut i, a)?.parse().context("--min-p")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
             "--cortex" | "--córtex" => cli.cortex = true,
             "--capas" => cli.capas = Some(value(&mut i, a)?.parse().context("--capas")?),
@@ -374,7 +383,19 @@ fn new_trainer_with_memory(cli: &Cli, mut memory: Memory) -> Result<LogosTrainer
         plaus: cli.plausibilidad.unwrap_or(trainer::GUIDE_PLAUSIBILITY),
     };
     trainer.reserva = cli.reserva.unwrap_or_default();
-    trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
+    let temperature = cli.temperatura.unwrap_or(0.0);
+    if !temperature.is_finite() || temperature < 0.0 {
+        bail!("--temp/--temperatura debe ser un número >= 0 (recibido: {})", temperature);
+    }
+    let top_p = cli.top_p.unwrap_or(1.0);
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        bail!("--top-p debe estar en (0, 1] (recibido: {})", top_p);
+    }
+    let min_p = cli.min_p.unwrap_or(0.0);
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        bail!("--min-p debe estar en [0, 1] (recibido: {})", min_p);
+    }
+    trainer.sample_opts = trainer::SampleOptions { temperature, top_p, min_p };
     for name in &cli.apagar {
         let i = memory::COMPONENT_NAMES
             .iter()
@@ -405,6 +426,14 @@ fn warn_inactive_cli_flags(cli: &Cli, t: &LogosTrainer, resuming_brain: bool, re
     {
         eprintln!(
             "[Aviso] --releer / --inhibir están inactivos porque --guia es 0 (actívalos junto con --guia > 0)."
+        );
+    }
+    if (cli.top_p.is_some_and(|p| p < 1.0) || cli.min_p.is_some_and(|p| p > 0.0))
+        && t.sample_opts.temperature <= 0.0
+        && cli.command != "evaluar"
+    {
+        eprintln!(
+            "[Aviso] --top-p / --min-p están inactivos porque --temp es 0 (modo voraz; añade p. ej. --temp 0.6 para activar el muestreo controlado)."
         );
     }
     if resuming_cortex && (cli.q_capas.is_some() || cli.capas.is_some() || cli.dim.is_some()) {

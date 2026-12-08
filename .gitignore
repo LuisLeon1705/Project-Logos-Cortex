@@ -5,11 +5,13 @@
 **/*.rs.bk
 *.pdb
 
-# --- Cerebros entrenados y progreso (cientos de MB; nunca al repositorio) ---
+# --- Cerebros entrenados, logs y artefactos temporales (nunca al repositorio) ---
 /checkpoints/
 *.bin
 *.bin.tmp
 *.progreso.json
+*.log
+*.zip
 
 # --- Datos ---
 # Los datasets de Hugging Face viven en ~/.cache/huggingface (fuera del repo).
