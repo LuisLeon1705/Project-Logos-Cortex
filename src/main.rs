@@ -433,17 +433,19 @@ fn trained_trainer(cli: &Cli) -> Result<LogosTrainer> {
     if let Some(cx_path) = &cli.cortex_de {
         let mut cx = Memory::read_cortex_from_checkpoint(cx_path)?
             .with_context(|| format!("'{}' no contiene un bloque de Córtex", cx_path.display()))?;
-        if t.memory.tables_active {
-            cx.arch_flags &= !cortex::CRT3_FLAG_PURE_CORTEX;
+        let pure_graft = t.memory.tables_active && cx.is_pure_cortex();
+        if pure_graft {
+            cx.prepare_for_table_graft(0.03);
         }
         let d = cx.dims();
         println!(
-            "[Córtex] Acoplado desde '{}' ({} capas x {}, {:.2}M parámetros, {})",
+            "[Córtex] Acoplado desde '{}' ({} capas x {}, {:.2}M parámetros, {}{})",
             cx_path.display(),
             d.l,
             d.d,
             cx.layout.total as f64 / 1e6,
-            if cx.uses_feat_v3() { "CRT3" } else { "CRT2" }
+            if cx.uses_feat_v3() { "CRT3" } else { "CRT2" },
+            if pure_graft { ", zero-init residual g_k=0.03" } else { "" }
         );
         t.cortex = Some(cx);
     }

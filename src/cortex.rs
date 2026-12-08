@@ -314,6 +314,75 @@ impl Cortex {
         self.arch_flags & CRT3_FLAG_PURE_CORTEX != 0
     }
 
+    /// Prepares a pure-Cortex (`CRT3_FLAG_PURE_CORTEX`) checkpoint for shock-free grafting onto
+    /// populated context tables (`logos acoplar`):
+    /// 1. Function-preserving constant-folding of all `table_features` columns that were constant
+    ///    during pure-Cortex training (`0..41`, `54`, `59`) into `b_in`, then zero-initializing
+    ///    those `W_in` columns (and their AdamW moments) so active tables cause zero `y_0` shock.
+    /// 2. Setting `W_g = 0`, `b_g = softplus_inv(init_gate)` (e.g. `0.03`) and resetting their
+    ///    AdamW moments so `Logits = W_out h + 0.03 * Σ log P_k` starts smoothly without a loss
+    ///    spike and opens only table gates that reduce cross-entropy.
+    /// 3. Clearing `CRT3_FLAG_PURE_CORTEX`.
+    pub fn prepare_for_table_graft(&mut self, init_gate: f32) {
+        let lay = &self.layout;
+        let Dims { d, e, f, k, .. } = lay.dims;
+        let xd = e + f;
+        let uniform_top = -(BYTE_VOCAB as f32).ln() / 4.0;
+        let feat_v3 = self.uses_feat_v3();
+
+        // Columns of `feat` that held a fixed constant value throughout pure-Cortex training:
+        // `(feat_idx, constant_value_during_pure_cortex)`.
+        let mut const_cols: Vec<(usize, f32)> = Vec::with_capacity(43);
+        for tk in 0..k.min(K_TABLES) {
+            let base = 3 * tk;
+            if base + 2 < f {
+                const_cols.push((base, uniform_top));
+                const_cols.push((base + 1, 1.0));
+                const_cols.push((base + 2, 0.0));
+            }
+        }
+        if 30 < f {
+            const_cols.push((30, 1.0));
+        }
+        for j in 31..41usize {
+            if j < f {
+                let c = if !feat_v3 && j == 36 { 1.0 } else { 0.0 };
+                const_cols.push((j, c));
+            }
+        }
+        if feat_v3 && f >= 64 {
+            const_cols.push((54, 0.0)); // tables_active
+            const_cols.push((59, 0.0)); // sparse_hit_ratio
+        }
+
+        for row in 0..d {
+            let mut bias_delta = 0.0f32;
+            let row_off = lay.w_in + row * xd;
+            for &(fj, cval) in &const_cols {
+                let idx = row_off + e + fj;
+                bias_delta += self.params[idx] * cval;
+                self.params[idx] = 0.0;
+                self.adam_m[idx] = 0.0;
+                self.adam_v[idx] = 0.0;
+            }
+            self.params[lay.b_in + row] += bias_delta;
+        }
+
+        // Small residual gate init so tables add a gentle signal without shocking `W_out h`.
+        let g_bias = softplus_inv(init_gate.max(1e-4));
+        for idx in lay.w_g..lay.w_g + k * d {
+            self.params[idx] = 0.0;
+            self.adam_m[idx] = 0.0;
+            self.adam_v[idx] = 0.0;
+        }
+        for idx in lay.b_g..lay.b_g + k {
+            self.params[idx] = g_bias;
+            self.adam_m[idx] = 0.0;
+            self.adam_v[idx] = 0.0;
+        }
+        self.arch_flags &= !CRT3_FLAG_PURE_CORTEX;
+    }
+
     /// One forward step on the CPU (evaluation, chat). `in_byte` is the byte read before this
     /// step, `feat` the table features, `logp` the table distributions (`k x 256`), `flags` the
     /// step flags. Updates `state` and returns the 256 logits.
@@ -973,6 +1042,82 @@ mod tests {
         assert!(feat_v3[50] > 0.0, "prompt_bytes recorded");
         assert!(feat_v3[51] > 0.0, "answer_offset recorded");
         assert_eq!(feat_v3[57], 1.0, "trailing '.' sets sentence-punctuation cue");
+    }
+
+    #[test]
+    fn pure_cortex_table_graft_is_function_preserving_and_shock_free() {
+        let dims = Dims { d: 32, l: 2, e: 16, f: 64, k: K_TABLES, q: 1 };
+        let mut c = Cortex::new(dims, 41);
+        c.arch_flags |= CRT3_FLAG_PURE_CORTEX;
+        let lay = c.layout.clone();
+        let mut rng = SplitMix(0x5555_AAAA_1234_5678);
+        for idx in lay.w_out..lay.w_out + BYTE_VOCAB * dims.d {
+            c.params[idx] = 0.3 * rng.next();
+        }
+        c.adam_m[lay.w_g] = 1.5;
+        c.adam_v[lay.b_g] = 2.5;
+
+        let mut pure_mem = Memory::with_table_budget_mib(0);
+        for &b in b"P: hola gato R: mi" {
+            pure_mem.read_byte(b);
+        }
+        let sc_pure = pure_mem.component_scores(&pure_mem.history);
+        let mut feat_pure = vec![0.0f32; dims.f];
+        let mut logp_pure = vec![0.0f32; dims.k * BYTE_VOCAB];
+        let (prev, flags) = step_inputs_for(&sc_pure, &pure_mem, &mut feat_pure, &mut logp_pure, true);
+
+        let mut st_before = CortexState::new(dims);
+        let (_, own_before, _) = c.step_diag(&mut st_before, prev, &feat_pure, &logp_pure, flags);
+
+        // Graft with zero-init residual (`init_gate = 0.03`).
+        c.prepare_for_table_graft(0.03);
+        assert!(!c.is_pure_cortex());
+        assert_eq!(c.adam_m[lay.w_g], 0.0);
+        assert_eq!(c.adam_v[lay.b_g], 0.0);
+
+        // 1. On pure inputs, `W_out h` must be mathematically preserved (constant-folded into b_in).
+        let mut st_after_pure = CortexState::new(dims);
+        let (_, own_after_pure, gates_pure) = c.step_diag(&mut st_after_pure, prev, &feat_pure, &logp_pure, flags);
+        for b in 0..BYTE_VOCAB {
+            assert!(
+                (own_before[b] - own_after_pure[b]).abs() < 1e-4,
+                "constant-folding drift at byte {b}: {} vs {}",
+                own_before[b],
+                own_after_pure[b]
+            );
+        }
+        for &g in &gates_pure {
+            assert!((g - 0.03).abs() < 1e-5, "expected init gate 0.03, got {g}");
+        }
+
+        // 2. When populated tables suddenly turn on, `W_out h` must STILL match `own_before`
+        //    exactly (zero y_0 shock!) and combined logits stay tightly bounded.
+        let mut tab_mem = Memory::with_table_divisor(4096);
+        for _ in 0..8 {
+            for &b in b"P: hola gato R: miau\x03" {
+                let h = tab_mem.history;
+                tab_mem.read_byte(b);
+                tab_mem.apply_table_plasticity(&h, b);
+            }
+        }
+        for &b in b"P: hola gato R: mi" {
+            tab_mem.read_byte(b);
+        }
+        let sc_tab = tab_mem.component_scores(&tab_mem.history);
+        let mut feat_tab = vec![0.0f32; dims.f];
+        let mut logp_tab = vec![0.0f32; dims.k * BYTE_VOCAB];
+        let (prev_t, flags_t) = step_inputs_for(&sc_tab, &tab_mem, &mut feat_tab, &mut logp_tab, true);
+        let mut st_after_tab = CortexState::new(dims);
+        let (logits_tab, own_after_tab, _) = c.step_diag(&mut st_after_tab, prev_t, &feat_tab, &logp_tab, flags_t);
+        for b in 0..BYTE_VOCAB {
+            assert!(
+                (own_before[b] - own_after_tab[b]).abs() < 1e-4,
+                "table feature shock on W_out h at byte {b}: {} vs {}",
+                own_before[b],
+                own_after_tab[b]
+            );
+        }
+        assert!(logits_tab.iter().all(|v| v.is_finite()));
     }
 
     #[test]

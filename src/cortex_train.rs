@@ -238,7 +238,12 @@ impl LogosTrainer {
         let dims = cortex.dims();
         let feat_v3 = cortex.uses_feat_v3();
         let eff_warmup = opts.effective_warmup(dims);
+        // When `--warmup N` is explicitly requested on a resumed/fine-tuned checkpoint, apply
+        // the ramp over this session's optimizer steps (`session_step`) so Phase 2 fine-tunes
+        // warm up cleanly even when `adam_step` is already large.
+        let session_warmup = opts.warmup.is_some() && cortex.adam_step > 0;
         let mut gpu = GpuCortex::new(&cortex, opts.streams, opts.micro, opts.window, opts.hyper, opts.tf32)?;
+        let start_step = gpu.step_count;
         let (cc_maj, cc_min) = gpu.compute_cap;
         let vram_gib = gpu.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
         let tables_mib = self.memory.tables().approx_bytes() as f64 / (1024.0 * 1024.0);
@@ -382,7 +387,12 @@ impl LogosTrainer {
                         if !batch.flags.iter().any(|&x| x & FLAG_VALID != 0) {
                             continue;
                         }
-                        let warm = ((gpu.step_count + 1) as f32 / eff_warmup as f32).min(1.0);
+                        let step_for_warm = if session_warmup {
+                            (gpu.step_count - start_step) + 1
+                        } else {
+                            gpu.step_count + 1
+                        };
+                        let warm = (step_for_warm as f32 / eff_warmup as f32).min(1.0);
                         gpu.forward_backward(mb, &batch)?;
                         gpu.optimizer_step(base_lr * warm * decay)?;
                     }
