@@ -126,7 +126,7 @@ EJEMPLOS
   logos entrenar --minutos 60
   logos entrenar --solo alpaca-es --bytes 2000000
   logos preguntar "¿Qué es la fotosíntesis?" --detalles
-  logos chat --cerebro checkpoints/logos_crt3_26m_final.bin --temp 0.6 --min-p 0.05 --top-p 0.9
+  logos chat --temp 0.6 --min-p 0.05 --top-p 0.9
   logos continuar "Once upon a time" --largo 300
 "#;
 

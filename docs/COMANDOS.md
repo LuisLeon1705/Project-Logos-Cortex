@@ -1,43 +1,40 @@
 # Comandos de Logos-Cortex
 
-Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyecto (`E:\Project-Logos-Cortex`). `.\logos` es el lanzador [`logos.cmd`](../logos.cmd): compila en modo release si hace falta y ejecuta. Equivale a `cargo run --release -- <comando>`.
+Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyecto (`E:\Project-Logos-Cortex`). `.\logos` es el lanzador [`logos.cmd`](../logos.cmd): compila en modo `--release` (CPU) si hace falta y ejecuta. Para entrenar el Córtex en GPU NVIDIA se usa el binario compilado con `--features gpu` (`.\target-gpu\release\logos.exe`).
 
 ---
 
-## 1. Receta para entrenar el cerebro completo (lo de mañana)
+## 1. Receta principal (`CRT3 26.8M` en 2 fases + tablas `11.2 GiB`)
 
-**Con el Córtex (GPU NVIDIA):** doble clic en `entrenar_cortex_140mb.bat`. Compila con la feature `gpu`, entrena con 140 MB el Córtex Latente en la GPU y las tablas en la CPU, y deja la evaluación en `checkpoints\evaluacion_cortex_140mb.txt`. Son 140 MB y no 235 porque los datasets de chat dan una sola vuelta (89 MB): con 235, TinyStories ocupa dos tercios de la mezcla y solo el 34 % de las respuestas termina sola; con 140, el 97 %, con el mismo BPB en respuestas (ver DISENO_CORTEX.md, sección 9). Unos 15 minutos con una RTX 3070. Equivale a:
+El cerebro principal por defecto vive en `checkpoints\logos_brain.bin` (`CRT3` `4×1024`, `26.8M` parámetros + `11.2 GiB` de tablas TinyLFU).
 
 ```powershell
+# Compilar con soporte GPU (CUDA 12-13)
 cargo build --release --features gpu --target-dir target-gpu
-.\target-gpu\release\logos.exe entrenar --cortex --desde-cero --bytes 140000000 --semilla 1 --telemetria 20000000
-.\target-gpu\release\logos.exe evaluar --semilla 1
+
+# (Una vez) Tablas completas de 11.2 GiB en CPU si no existe un cerebro base con tablas
+.\logos entrenar --desde-cero --bytes 760000000 --semilla 1 --telemetria 50000000 --cerebro checkpoints\tablas_760mb.bin
+
+# Fase 1: Pre-entrenar Córtex puro CRT3 26.8M (760 MB, 100 % GPU, ~0.36 GiB en disco)
+.\target-gpu\release\logos.exe entrenar --cortex --desde-cero --capas 4 --dim 1024 --tablas-mb 0 `
+  --bytes 760000000 --lr 0.0008 --warmup 600 --semilla 1 --telemetria 50000000 `
+  --cerebro checkpoints\crt3_26m_puro_760mb.bin
+
+# Fase 2: Acoplar con injerto residual zero-init (g_k=0.03) hacia el cerebro principal y calibrar 30 MB
+.\target-gpu\release\logos.exe acoplar --cerebro checkpoints\tablas_760mb.bin `
+  --cortex-de checkpoints\crt3_26m_puro_760mb.bin --salida checkpoints\logos_brain.bin
+.\target-gpu\release\logos.exe entrenar --cortex --bytes 30000000 --lr 0.0002 --warmup 300 `
+  --aux 0.1 --abandono 0.30 --semilla 1 --cerebro checkpoints\logos_brain.bin
+
+# Evaluar y conversar
+.\logos evaluar --semilla 1 --guia 2
+.\logos chat
 ```
 
-**Solo tablas (sin GPU):** doble clic en `entrenar_235mb.bat`. Entrena desde cero las tablas con la mezcla lineal, evalúa y guarda la evaluación en `checkpoints\evaluacion_235mb.txt`. Si ya hay un cerebro, pregunta antes de sustituirlo. Hace exactamente lo mismo que los comandos de abajo.
-
-```powershell
-.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
-.\logos evaluar --semilla 1
-```
-
-- Solo tablas: unos 250 000 bytes/s con 8 lectores (20 MB en 1.3 min). Con el Córtex: unos 175 000 bytes/s con una RTX 3070.
-- Usa **unos 9 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~8.7 GB**) cada 10 minutos y al terminar. Al guardar necesita otros ~8.7 GB libres de forma temporal (escribe un `.tmp` y luego lo renombra).
-- `--semilla 1` hace que el resultado sea reproducible y comparable con las cifras de la documentación.
-- `--telemetria 20000000` imprime un informe cada 20 MB. El valor por defecto (20 000 bytes) llena la pantalla.
-- **Ctrl+C** guarda y sale. Para continuar, repite el comando **sin** `--desde-cero`: retoma el cerebro guardado y el progreso de cada dataset.
-
-Si prefieres limitar por tiempo en vez de por bytes:
-
-```powershell
-.\logos entrenar --desde-cero --minutos 180 --semilla 1 --telemetria 20000000
-```
-
-Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
-
-```powershell
-.\logos entrenar --bytes 500000000 --telemetria 20000000
-```
+- **Memoria y disco:** con tablas completas usa **~14 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~11.27 GiB**, más copia `.tmp` al guardar). En modo Córtex puro (`--tablas-mb 0`) usa **< 2 GB de RAM** y **~0.36 GiB** en disco (~1.9 GiB de VRAM en RTX 3070).
+- `--semilla 1` garantiza resultados reproducibles y comparables con la documentación.
+- **Ctrl+C** guarda y sale. Para reanudar una sesión interrumpida, repite el comando **sin** `--desde-cero`.
+- Para un entrenamiento rápido de prueba (`CRT2` 5.26M, 140 MB, ~15 min en RTX 3070) sigue disponible [`entrenar_cortex_140mb.bat`](../entrenar_cortex_140mb.bat).
 
 ---
 
@@ -45,102 +42,82 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 
 | Comando | Qué hace |
 | :--- | :--- |
-| `.\logos ayuda` | Muestra la ayuda con todas las opciones. |
-| `.\logos descargar` | Descarga los datasets activos de [`datasets.json`](../datasets.json) a la caché de Hugging Face (`~\.cache\huggingface\hub`, ~2.4 GB la primera vez). Si alguno falla, lo dice. |
-| `.\logos entrenar` | Entrena con los datasets descargados. Para con Ctrl+C, `--minutos N` o `--bytes N`. Guarda cada 10 minutos y al salir. |
-| `.\logos evaluar` | Mide bits por byte (BPB) en muestras reservadas que nunca se entrenan (1 de cada 50), por dataset, con ablación por componente, ocupación de las tablas y deflate -9 como referencia. Después responde las preguntas reservadas y mide las respuestas (cómo terminan, idioma, palabras en común con la real, repeticiones). No modifica el cerebro. |
+| `.\logos ayuda` | Muestra la ayuda completa con todas las opciones. |
+| `.\logos descargar` | Descarga los datasets activos de [`datasets.json`](../datasets.json) a la caché de Hugging Face (`~\.cache\huggingface\hub`, ~3.8 GB la primera vez). |
+| `.\logos entrenar` | Entrena tablas en CPU o Córtex + tablas en GPU (`--cortex`). Para con Ctrl+C, `--minutos N` o `--bytes N`. Guarda cada 10 minutos y al salir. |
+| `.\logos acoplar` | Injerta el Córtex (`CRT2`/`CRT3`) de `--cortex-de` sobre las tablas completas de `--cerebro` y guarda en `--salida` sin duplicar RAM. Si el Córtex es puro (`--tablas-mb 0`), aplica plegado constante e inicialización residual *zero-init* (`g_k = 0.03`). |
+| `.\logos evaluar` | Mide BPB y argmax en muestras reservadas nunca entrenadas (1 de cada 50), ablación (incluida la cabeza propia sin tablas), ocupación de tablas, cierre `0x03` y métricas de generación (`voraz`, `voraz+guía` si `--guia > 0`, y muestreo). No modifica el cerebro. |
+| `.\logos diagnosticar` | Con Córtex: mide dependencia pregunta→respuesta por tramo, compuertas medias `g_k`, falsos finales y efecto de `--guia`. |
 | `.\logos medir` | Mide la velocidad (µs por byte de cada fase) con un cerebro nuevo. No toca el guardado. |
-| `.\logos chat` | Conversación interactiva. Escribe `/continuar <texto>` para continuar un texto libre y `salir` para terminar. |
-| `.\logos preguntar "texto"` | Hace una sola pregunta y sale. |
-| `.\logos continuar "texto"` | Continúa un texto libre (cuento, código) sin el formato pregunta/respuesta. |
-| `.\logos estado` | Muestra el cerebro guardado, los datasets descargados y cuántas muestras se leyeron de cada uno. Con `--detalles`, además, los MB de entrenamiento que da cada dataset en una sesión (con `max_vueltas` y `max_mb`). |
+| `.\logos chat` | Conversación interactiva byte a byte con freno anti-bucles (1–4 B + 12 B). Soporta `/continuar <texto>` y `salir`. |
+| `.\logos preguntar "texto"` | Responde una sola pregunta y sale (admite `--memoria "<contexto>"`). |
+| `.\logos continuar "texto"` | Continúa un texto libre (cuento, código) sin protocolo pregunta/respuesta. |
+| `.\logos estado` | Inspección O(1) del cerebro guardado (formato `CRT2`/`CRT3`, capas, dim, parámetros, paso de AdamW), datasets y progreso. Con `--detalles` lista los MB por sesión de cada dataset. |
 
 ---
 
-## 3. Todas las opciones
+## 3. Opciones principales
 
 | Opción | Para qué comandos | Qué hace |
 | :--- | :--- | :--- |
-| `--grupo <nombre>` | descargar, entrenar, evaluar | Solo los datasets de ese grupo: `chat`, `codigo` o `cuentos`. |
-| `--solo <nombre>` | descargar, entrenar, evaluar | Solo el dataset con ese nombre (por ejemplo `alpaca-es`). |
-| `--archivo <ruta>` | entrenar, evaluar | Usa un archivo local en vez de `datasets.json`. |
-| `--formato <formato>` | con `--archivo` | Formato del archivo local. Por defecto según la extensión: `.json` → `instrucciones_json`, `.jsonl` → `jsonl_texto`, otra → `texto`. |
-| `--minutos <N>` | entrenar | Entrena N minutos y para. |
-| `--bytes <N>` | entrenar | Entrena N bytes y para. Los datasets con límite de vueltas reparten sus bytes a lo largo de la sesión. |
-| `--desde-cero` | entrenar | Empieza un cerebro nuevo: ignora el guardado y el progreso (los sobrescribe). |
+| `--grupo <nombre>` | descargar, entrenar, evaluar | Filtra por grupo: `chat`, `codigo` o `cuentos`. |
+| `--solo <nombre>` | descargar, entrenar, evaluar | Usa solo ese dataset (p. ej. `alpaca-es`). |
+| `--archivo <ruta>` | entrenar, evaluar | Usa un archivo local en lugar de `datasets.json`. |
+| `--formato <formato>` | con `--archivo` | Formato del archivo local (`.json` → `instrucciones_json`, `.jsonl` → `jsonl_texto`, otro → `texto`). |
+| `--minutos <N>` / `--bytes <N>` | entrenar | Límite de duración o bytes de la sesión (reparte los datasets con `max_vueltas` a lo largo de la sesión). |
+| `--desde-cero` | entrenar | Crea un cerebro nuevo ignorando el checkpoint y el progreso previos. |
 | `--guardar-cada <min>` | entrenar | Minutos entre guardados automáticos (por defecto 10). |
-| `--telemetria <bytes>` | entrenar | Bytes entre informes (por defecto 20 000; recomendado 20 000 000). |
-| `--hilos <N>` | entrenar | Lectores en paralelo (por defecto: núcleos físicos, 8 en un 5800X). `1` = entrenamiento secuencial. |
-| `--ronda <KB>` | entrenar | Modo anterior: cada lector lee muestras enteras hasta unos KB antes de juntar lo aprendido (antes, 16 por defecto). |
-| `--semilla <N>` | entrenar, evaluar | Semilla fija: pesos iniciales del Córtex, abandono de tablas y muestreo. Sin Córtex, el entrenamiento ya es determinista. |
-| `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes en la mezcla lineal: `confianza` (por defecto), `orden`, `unica` o `fija`. Un cerebro ya entrenado conserva el modo con que se creó. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
-| `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
-| `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
-| `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 2 000, continuar y evaluar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
-| `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes al predecir, para medir cuánto aportan (nombres: 1B, 2B, 4B, 7B, 12B, 24B, 48B, puente, sintaxis, habituacion, pal2, palP). Afecta a la mezcla lineal, no al Córtex. |
-| `--cortex` | entrenar | Entrena el Córtex Latente en la GPU junto con las tablas (binario compilado con `--features gpu`). `--flujos N` flujos (512), `--micro N` flujos por paso de AdamW (128: 4 pasos por ventana), `--ventana N` pasos de BPTT (64), `--lr x` (0.002, con calentamiento de 200 pasos y bajada lineal al 10 % si hay límite), `--aux x` peso de la pérdida de la cabeza propia del Córtex (0), `--abandono x` probabilidad de ocultarle las tablas de 24/48 B en un paso (0.15), `--sin-tf32` GEMM en FP32, `--q-capas N` capas que reciben el vector de la pregunta (1), `--peso-pregunta y` peso de la pérdida en los bytes de la pregunta (0.25), `--peso-respuesta x --tramo-respuesta N` peso de los primeros N bytes de cada respuesta (1 y 64). |
-| `--ronda-bytes <N>` | entrenar | Bytes que lee cada lector antes de fusionar (**por defecto 2048**); continúa su muestra en la ronda siguiente. Con muchos lectores (`--hilos 256 --ronda-bytes 64`) emula el entrenamiento sincronizado de la GPU. |
-| `--guia <α>` | chat, preguntar, evaluar | Con Córtex: guía por contraste con la pregunta en los 3 primeros bytes de cada palabra (α, α/2, α/4). Por defecto 2 en chat y preguntar, 0 en evaluar. |
-| `--max-bytes <N>` | chat, preguntar, continuar, evaluar | Igual que `--largo`. |
-| `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
-| `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |
-| `--cerebro <ruta>` | todos | Archivo del cerebro (por defecto `checkpoints\logos_brain.bin`). Su progreso se guarda al lado como `<nombre>.progreso.json`. |
+| `--telemetria <bytes>` | entrenar | Bytes entre informes en consola (por defecto 20 000; recomendado `20000000` o `50000000`). |
+| `--hilos <N>` | entrenar (solo tablas) | Lectores paralelos en CPU (por defecto núcleos físicos; `1` = secuencial). |
+| `--ronda-bytes <N>` / `--ronda <KB>` | entrenar (solo tablas) | Bytes por lector antes de fusionar (por defecto 2048 B; `--ronda <KB>` usa muestras enteras). |
+| `--semilla <N>` | entrenar, evaluar, chat | Semilla determinista (pesos, abandono de tablas y muestreo sin crate `rand`). |
+| `--mezcla <modo>` / `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Mezcla lineal de tablas: `confianza` (defecto), `orden`, `unica` o `fija`; LR por defecto `0.005`. |
+| `--cortex` | entrenar (GPU) | Activa el Córtex Latente en GPU: `--capas N` (3; `4` en `CRT3`), `--dim N` (512; `1024` en `CRT3`), `--tablas-mb N` (`0` = Córtex puro, omitido = `11.2 GiB`), `--flujos N` (512), `--micro N` (128), `--ventana N` (64), `--lr x` (`0.002`; `0.0008` en `CRT3` `4×1024`), `--warmup N` (escala proporcional a `--dim` si se omite), `--aux x` (peso de cabeza propia, `0`), `--abandono x` (`0.15`), `--sin-tf32`, `--q-capas N` (`1`), `--peso-pregunta y` (`0.25`), `--peso-respuesta x` / `--tramo-respuesta N` (`1` y `64`). |
+| `--cortex-de <ruta>` | acoplar, evaluar, chat, preguntar | Carga el bloque Córtex (`CRT2`/`CRT3`) desde otro checkpoint en O(1) sobre las tablas de `--cerebro`. |
+| `--salida <ruta>` | acoplar | Ruta del checkpoint fusionado de salida. |
+| `--memoria <texto>` | preguntar | Inyecta contexto externo con protocolo `[MEMORIA] <texto> [PREGUNTA] <q> [RESPUESTA] `. |
+| `--temp <x>`, `--temperatura <x>` | chat, preguntar, continuar | `0` = voraz (defecto); `> 0` = muestreo determinista por temperatura (p. ej. `0.6`). |
+| `--top-p <p>` | chat, preguntar, continuar, evaluar | Corte núcleo en `(0, 1]` con `--temp > 0` (por defecto `1.0` = apagado; p. ej. `0.9`). |
+| `--min-p <p>` | chat, preguntar, continuar, evaluar | Umbral mínimo relativo al mejor byte en `[0, 1]` con `--temp > 0` (por defecto `0.0`; p. ej. `0.05`). |
+| `--guia <α>` | chat, preguntar, evaluar | Guía por contraste con la pregunta (`2` por defecto en `chat`/`preguntar`, `0` en `evaluar`). Se combina con `--plausibilidad x` (`0.05` por defecto), `--guia-corta`, `--releer N` e `--inhibir x`. |
+| `--largo <N>`, `--max-bytes <N>` | chat, preguntar, continuar, evaluar | Bytes máximos de respuesta (`chat`/`preguntar`: 2000; `continuar`/`evaluar`: 400). |
+| `--muestras <N>` | evaluar, diagnosticar | Muestras reservadas por dataset (por defecto 30). |
+| `--reserva-limites P,R` / `--reserva-filtro P,R` / `--reserva-comun P,R` | evaluar, diagnosticar | Compatibilidad de división de reserva con cerebros anteriores a Fase 2 (`600,2000`). |
+| `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes en la mezcla lineal de tablas (`1B..48B`, `puente`, `pal2`, `palP`, etc.). |
+| `--detalles` | chat, preguntar, estado | Muestra palabras clave reconocidas (o MB por sesión en `estado`). |
+| `--ejecutar-rust` | chat, preguntar | Compila y ejecuta bloques ```` ```rust ```` con `fn main` en `generado\` (apagado por defecto por seguridad). |
+| `--cerebro <ruta>` | todos | Ruta del checkpoint (por defecto `checkpoints\logos_brain.bin`). |
 | `--datasets <ruta>` | todos | Registro de datasets (por defecto `datasets.json`). |
 
 ---
 
-## 4. Recetas
+## 4. Recetas rápidas
 
-**Primera vez en una máquina nueva**
-
-```powershell
-.\logos descargar
-.\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
-.\logos evaluar --semilla 1
-.\logos chat
-```
-
-**Prueba rápida de que todo funciona (1–2 minutos)**
+**Conversar con muestreo controlado y freno anti-bucles**
 
 ```powershell
-.\logos entrenar --desde-cero --bytes 2000000 --semilla 1 --cerebro checkpoints\prueba.bin
-.\logos evaluar --semilla 1 --cerebro checkpoints\prueba.bin
+.\logos chat --temp 0.6 --min-p 0.05 --top-p 0.9
 ```
 
-**Comparar un cambio de código contra la referencia**
+**Preguntar con memoria externa (`[MEMORIA]`)**
 
 ```powershell
-.\logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints\referencia_2mb.bin
+.\logos preguntar "¿Cuál es el puerto?" --memoria "El servicio escucha en el puerto 8080 con TLS." --detalles
 ```
 
-Para cambios que afecten a la escala, compara también con 20 MB (unos 13 minutos):
+**Evaluar otro checkpoint sin tocar el principal**
 
 ```powershell
-.\logos entrenar --desde-cero --bytes 20000000 --semilla 1 --cerebro checkpoints\prueba_20mb.bin
-.\logos evaluar --semilla 1 --cerebro checkpoints\prueba_20mb.bin
+.\logos evaluar --semilla 1 --guia 2 --cerebro checkpoints\logos_brain_crt2_5m.bin
 ```
 
-**Entrenar solo con un tipo de datos**
+**Entrenar con un archivo local propio**
 
 ```powershell
-.\logos entrenar --grupo chat --minutos 60
-.\logos entrenar --solo alpaca-es --bytes 20000000
+.\logos entrenar --archivo datos\mis_textos.txt --formato texto --minutos 30 --cerebro checkpoints\propio.bin
 ```
 
-**Entrenar con un archivo propio**
-
-```powershell
-.\logos entrenar --archivo C:\datos\mis_textos.txt --formato texto --minutos 30
-```
-
-Formatos: `instrucciones_json`, `explicacion_codigo_json`, `humaneval_jsonl`, `cuentos_endoftext`, `texto` (párrafos separados por línea en blanco), `jsonl_texto` (JSONL con campo `text`, `story` o `content`).
-
-**Preguntar mostrando qué palabras reconoció**
-
-```powershell
-.\logos preguntar "¿Qué es la fotosíntesis?" --detalles
-.\logos continuar "Once upon a time" --largo 300
-```
+Formatos soportados: `instrucciones_json`, `instrucciones_jsonl`, `explicacion_codigo_json`, `humaneval_jsonl`, `cuentos_endoftext`, `texto`, `jsonl_texto`.
 
 ---
 
@@ -148,31 +125,25 @@ Formatos: `instrucciones_json`, `explicacion_codigo_json`, `humaneval_jsonl`, `c
 
 | Ruta | Qué es |
 | :--- | :--- |
-| `checkpoints\logos_brain.bin` | El cerebro (formato `LOGOS_V6`, ~8.7 GB). |
-| `checkpoints\evaluacion_235mb.txt` | La evaluación que deja `entrenar_235mb.bat`. |
-| `checkpoints\progreso.json` | Cuántas muestras se leyeron de cada dataset (para continuar). |
-| `checkpoints\logos_progress.log` | Registro de los informes de entrenamiento. |
-| `checkpoints\referencia_2mb.bin` | Cerebro de 2 MB con semilla 1 para comparar cambios (1.906 BPB). |
-| `generado\` | Programas Rust que el chat intenta compilar cuando su respuesta contiene `fn main`. |
-
-Los cerebros de formatos antiguos (`logos_brain_v4_235mb.bin`, `logos_brain_v5a_235mb.bin`, `logos_brain_v5b_235mb.bin`) **ya no se pueden cargar** con esta versión. Se conservan solo como registro y se pueden borrar para liberar ~1.2 GB.
+| `checkpoints\logos_brain.bin` | Cerebro principal (`LOGOS_C1` + `CRT3` `4×1024`, ~11.27 GiB). |
+| `checkpoints\crt3_26m_puro_760mb.bin` | Córtex puro Fase 1 (`--tablas-mb 0`, ~0.36 GiB). |
+| `checkpoints\logos_brain_crt2_5m.bin` | Respaldo del cerebro anterior `CRT2` (`3×512`, ~11.03 GiB). |
+| `checkpoints\progreso.json` | Muestras consumidas por dataset del cerebro principal (para reanudar). |
+| `checkpoints\logos_progress.log` | Registro de informes de entrenamiento del cerebro principal. |
+| `generado\` | Programas Rust compilados cuando se usa `--ejecutar-rust`. |
 
 ---
 
-## 6. Desarrollo
+## 6. Desarrollo y verificación
 
 ```powershell
-cargo build --release          # compila
-cargo test --release           # 12 tests (tablas dispersas, admisión, fusión, checkpoint, puente...)
-.\logos medir                  # velocidad por fase
+cargo test                                                        # 37 tests CPU (0 warnings)
+cargo test --features gpu --target-dir target-gpu                 # 41 tests GPU (incluye gradientes finitos f16/CRT3)
+cargo build --release                                             # binario CPU optimizado
+cargo build --release --features gpu --target-dir target-gpu      # binario GPU optimizado
+.\logos medir                                                     # velocidad por fase en CPU
 ```
 
 Cada cambio al modelo se mide con `evaluar` antes y después (ver [AGENTS.md](../AGENTS.md)).
 
-### Guía y reservas (Fase 3)
-
-- `--plausibilidad x`: la guía (`--guia`) solo actúa sobre los bytes con al menos `x` veces la probabilidad del mejor. Por defecto 0.05; 0 la quita.
-- `--reserva-limites P,R` (`evaluar`, `diagnosticar`): mide con las muestras reservadas que tenía un cerebro entrenado con preguntas de hasta P bytes y respuestas de hasta R. Para los cerebros anteriores a la Fase 2, `600,2000`.
-- `--reserva-filtro P,R`: la reserva actual, solo con las muestras que caben en P,R; sirve para comparar un cerebro nuevo con uno medido con `--reserva-limites P,R`.
-- `--reserva-comun P,R`: solo las muestras reservadas con los dos límites (suele haber muy pocas).
 
